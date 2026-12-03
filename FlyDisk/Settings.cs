@@ -40,15 +40,21 @@ namespace FlyDisk
         private readonly DiskConfig _config;
         /// <summary>「L2 管理」确认后的回调：把该列表立即并入全局配置并落盘；返回 null = 成功，否则为错误信息</summary>
         private readonly Func<IReadOnlyList<L2DiskConfig>, string?>? _onL2Committed;
+        /// <summary>「模式管理」确认后的回调：和 L2 管理一样立即并入全局配置；返回 null = 成功</summary>
+        private readonly Func<IReadOnlyList<DiskModeConfig>, string?>? _onModesCommitted;
+        private readonly ToolTip _tips = new();
 
         /// <summary>控件登记表（见 <see cref="ILocalizable"/>）：静态文本键 → 控件</summary>
         public Dictionary<string, List<Control>> TextBindings { get; } = new();
 
-        public Settings(DiskConfig config, Func<IReadOnlyList<L2DiskConfig>, string?>? onL2Committed = null)
+        public Settings(DiskConfig config,
+            Func<IReadOnlyList<L2DiskConfig>, string?>? onL2Committed = null,
+            Func<IReadOnlyList<DiskModeConfig>, string?>? onModesCommitted = null)
         {
             InitializeComponent();
             _config = config;
             _onL2Committed = onL2Committed;
+            _onModesCommitted = onModesCommitted;
 
             // 静态文本全部登记在这里（Designer 里的中文初值随后被覆盖）；动态文本走 ApplyDynamicText
             Bind("settings.basicHeader", lblBasicHeader);
@@ -65,6 +71,7 @@ namespace FlyDisk
             Bind("settings.groupCache", groupBoxCache);
             Bind("settings.groupSsd", groupBoxSsd);
             Bind("settings.l2Manage", btnL2Manage);
+            Bind("settings.modeManage", btnModeManage);
             Bind("settings.groupAdvancedL1", groupBoxAdvancedL1);
             Bind("settings.evictionWindow", lblEvictionWindow);
             Bind("settings.evictionGrace", lblEvictionGrace);
@@ -77,6 +84,7 @@ namespace FlyDisk
             Bind("settings.remoteAddress", lblRemoteAddress);
 
             LocalizationManager.Apply(this);
+            ApplyTooltips();
         }
 
         /// <summary>登记一条「键 → 控件」（一条键可绑多个控件）</summary>
@@ -97,6 +105,35 @@ namespace FlyDisk
             // 底部估算与 L2 摘要都含数字，不在 TextBindings 里；切语言时跟着重刷
             RefreshL2Summary();
             UpdateMemoryEstimate();
+            ApplyTooltips();
+        }
+
+        /// <summary>把“看不懂的设置”用一句通俗解释挂在标题/控件上；中英切换时重刷。</summary>
+        private void ApplyTooltips()
+        {
+            _tips.SetToolTip(chkEnableCache, Locale.T("settings.tip.enableMemoryCache"));
+            _tips.SetToolTip(lblEviction, Locale.T("settings.tip.eviction"));
+            _tips.SetToolTip(trackEviction, Locale.T("settings.tip.eviction"));
+            _tips.SetToolTip(lblStop, Locale.T("settings.tip.stop"));
+            _tips.SetToolTip(trackStop, Locale.T("settings.tip.stop"));
+            _tips.SetToolTip(lblEvictionWindow, Locale.T("settings.tip.evictionWindow"));
+            _tips.SetToolTip(lblEvictionGrace, Locale.T("settings.tip.evictionGrace"));
+            _tips.SetToolTip(lblEvictionBatch, Locale.T("settings.tip.evictionBatch"));
+            _tips.SetToolTip(lblSsdConservative, Locale.T("settings.tip.ssdConservative"));
+            _tips.SetToolTip(trackSsdConservative, Locale.T("settings.tip.ssdConservative"));
+            _tips.SetToolTip(lblGhostFraction, Locale.T("settings.tip.ghostFraction"));
+            _tips.SetToolTip(label2, Locale.T("settings.tip.listenAddress"));
+            _tips.SetToolTip(txtListenAddress, Locale.T("settings.tip.listenAddress"));
+            _tips.SetToolTip(lblListenPort, Locale.T("settings.tip.listenPort"));
+            _tips.SetToolTip(numListenPort, Locale.T("settings.tip.listenPort"));
+            _tips.SetToolTip(chkAutoIscsiLogin, Locale.T("settings.tip.autoIscsiLogin"));
+            _tips.SetToolTip(lblL2Summary, Locale.T("settings.tip.l2Summary"));
+            _tips.SetToolTip(btnL2Manage, Locale.T("settings.tip.l2Manage"));
+            _tips.SetToolTip(btnModeManage, Locale.T("settings.tip.modeManage"));
+            _tips.SetToolTip(lblRemotePort, Locale.T("settings.tip.remotePort"));
+            _tips.SetToolTip(numRemotePort, Locale.T("settings.tip.remotePort"));
+            _tips.SetToolTip(lblRemoteAddress, Locale.T("settings.tip.remoteAddress"));
+            _tips.SetToolTip(txtRemoteAddress, Locale.T("settings.tip.remoteAddress"));
         }
 
         private void Settings_Load(object sender, EventArgs e)
@@ -257,6 +294,22 @@ namespace FlyDisk
 
             // L2 管理有自己的「确定」⇒ 立即落盘并同步到全局配置，不依赖本窗口的「保存」
             string? error = _onL2Committed?.Invoke(_config.L2Disks);
+            if (error != null)
+            {
+                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
+                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
+            }
+        }
+
+        /// <summary>
+        /// 「模式管理」：与「L2 管理」同口径——它自己的「确定」立即生效并落盘，
+        /// 不随本窗口的「取消」回滚（避免用户改完模式、关掉设置后被静默丢弃）。
+        /// </summary>
+        private void btnModeManage_Click(object sender, EventArgs e)
+        {
+            if (!ModeManage.Run(this, _config)) return;
+
+            string? error = _onModesCommitted?.Invoke(_config.DiskModes);
             if (error != null)
             {
                 Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),

@@ -62,6 +62,29 @@ namespace FlyDisk.Models
         /// <summary>当前仍连着的 iSCSI 连接数（0 = 没有发起程序挂着；-1 = 查询失败；目标未运行时为 0）。有连接时停止会被拒绝</summary>
         public int ActiveConnections { get; set; }
 
+        // ===== 模式 / 策略（P0-PR2 读侧；写回 P3 未实现）=====
+
+        /// <summary>本次会话的加速模式</summary>
+        public CacheMode Mode { get; set; } = CacheMode.Safe;
+
+        /// <summary>策略里的写模式；P3 之前引擎不会真的执行 Deferred</summary>
+        public WritePolicy WriteStrategy { get; set; } = WritePolicy.WriteThrough;
+
+        /// <summary>极速 + 启用 L2 + 用户勾选时的有效值；P3 前只是配置</summary>
+        public bool JournalEnabled { get; set; }
+
+        /// <summary>写回窗口（毫秒）；安全模式为 0</summary>
+        public int DeferredWindowMs { get; set; }
+
+        /// <summary>L2 顺序流采样间隔（块）</summary>
+        public int StreamSampleEvery { get; set; }
+
+        /// <summary>是否启用 read-around（仅极速）</summary>
+        public bool ReadAround { get; set; }
+
+        /// <summary>read-around 块数</summary>
+        public int ReadAroundBlocks { get; set; }
+
         /// <summary>目标 IQN</summary>
         public string TargetIqn { get; set; } = string.Empty;
 

@@ -80,6 +80,20 @@ namespace FlyDisk.Engine
 
         /// <summary>克隆盘号（未加速 / 已停止时为空）</summary>
         public IReadOnlyList<int> CloneDiskNumbers => _cloneDiskNumbers;
+
+        /// <summary>
+        /// 手动挂载模式下的基线：target 启动时系统里已有的盘号。用户在「iSCSI 发起程序」里
+        /// 手动登录后，新出现的差集才是克隆盘；<see cref="Target_OnAuthorizationRequest"/> 用它触发一次检查。
+        /// </summary>
+        private HashSet<int>? _manualDisksBeforeMount;
+        private int _manualCloneCheckStarted;
+
+        /// <summary>
+        /// 手动挂载后发现克隆盘异常（脱机 / 只读 / 未出现）时抛出已本地化的说明，供界面写入主日志。
+        /// 自动挂载模式不走它（那边由 <see cref="IscsiCloneCheckException"/> 统一处理）。
+        /// </summary>
+        public event Action<string>? OnCloneDiskIssue;
+
         private ISCSITarget? _target;
         private ISCSIServer? _server;
         private readonly object _lifecycleLock = new();
@@ -252,6 +266,12 @@ namespace FlyDisk.Engine
             {
                 // 克隆盘类失败**刻意让源盘保持脱机**：整套重试只有"从脱机状态起步"才能绕开
                 // Windows 的"冗余路径"判定（见 TODO 的排障记录）。若恢复成联机再重试，等于原地重来一次。
+                //
+                // **必须先把刚建立的发起端会话摘掉**：整套重试会 new 一个 TargetService，新实例
+                // 没有旧实例的 _hasSession，无法替它登出；旧会话留着会让下一次 Login 直接返回
+                // ISDSC_TARGET_ALREADY_LOGGED_IN (0xEFFF003F)。这里 target 还没停，登出通常能成功。
+                DisconnectInitiatorWithRetry();
+                WaitForAutoConnectionGone();
                 StopCore(restoreDeviceState: false);
                 throw;
             }
@@ -316,8 +336,11 @@ namespace FlyDisk.Engine
             BlockGeometry geometry = _geometry ?? BlockGeometry.Minimal(info.BytesPerSector, info.SizeBytes);
             _geometry = geometry;
 
-            _cache = new CacheService(_config, info, geometry);
-            _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize);
+            // 策略由 Form1.BuildSessionConfig 按盘解析一次；TargetService 只消费，不再解释模式字符串。
+            // 远程 / 直接构造 TargetService 的路径没有 RuntimePolicy 时回落到安全模式。
+            CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
+            _cache = new CacheService(_config, info, geometry, policy);
+            _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy);
 
             var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
             target.OnStandardInquiry += Target_OnStandardInquiry;
@@ -331,6 +354,11 @@ namespace FlyDisk.Engine
             _server = server;
             server.OnLogEntry += Server_OnLogEntry;
             server.AddTarget(target);
+
+            // 基线必须在 listen **之前**取：手动挂载是用户点了 iSCSI 发起程序就可能立刻连上的，
+            // 若在 Start 之后再扫描，极短窗口内的登录会看到 _manualDisksBeforeMount == null 而漏检。
+            HashSet<int> disksBeforeMount = ScanProbedDiskNumbers();
+
             server.Start(new IPEndPoint(IPAddress.Parse(_config.ListenAddress), _config.ListenPort));
 
             // 目标已经 listen，立刻用发起端 API 把它挂回系统视野（"目标启动成功即自动挂载"）。
@@ -344,13 +372,14 @@ namespace FlyDisk.Engine
             _lastSourceReadOnly = null;
             TraceSourceDiskAttributes();
 
+            // 登录前系统视野的基线已在 listen 之前取好（见上）；这里只复位手动模式状态。
+            _manualDisksBeforeMount = null;
+            Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
+
             // 自动登录可以关闭（设置里「启用自动 iSCSI 登录」）：关闭时 target 照常 listen，
-            // 由用户到「iSCSI 发起程序」里手动挂载；此时也不做克隆盘检查（没有登录就没有新盘）。
+            // 由用户到「iSCSI 发起程序」里手动挂载；挂载成功后同样要检查克隆盘是否被系统判为冗余路径。
             if (_config.EnableAutoIscsiLogin)
             {
-                // 记下"登录前系统视野里有哪几块盘"：登录后新出现的才是本程序的 iSCSI 克隆盘（见 CheckCloneDisk）。
-                HashSet<int> disksBeforeMount = ScanProbedDiskNumbers();
-
                 bool mounted = _initiator.Connect(_config.TargetIqn, _config.ListenAddress, _config.ListenPort,
                     out string mountError);
                 if (!mounted)
@@ -370,7 +399,8 @@ namespace FlyDisk.Engine
             }
             else
             {
-                LogService.DebugFile("自动 iSCSI 登录已关闭（由用户手动挂载）");
+                _manualDisksBeforeMount = disksBeforeMount;
+                LogService.DebugFile("自动 iSCSI 登录已关闭（由用户手动挂载；登录后会在 OnAuthorizationRequest 里检查克隆盘）");
             }
 
             return EngineResult.Success;
@@ -642,6 +672,8 @@ namespace FlyDisk.Engine
             _sourceInfo = null;
             _device = null;
             _cloneDiskNumbers.Clear();
+            _manualDisksBeforeMount = null;
+            Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
 
             // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点
             bool idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
@@ -898,6 +930,13 @@ namespace FlyDisk.Engine
                 SlabBytes = _geometry?.SlabBytes ?? 0,
                 DeviceWasOffline = info != null && !info.WasOnline,
                 ActiveConnections = IsRunning ? GetActiveConnectionCount() : 0,
+                Mode = _config.RuntimePolicy?.Mode ?? CacheMode.Safe,
+                WriteStrategy = _config.RuntimePolicy?.Write ?? WritePolicy.WriteThrough,
+                JournalEnabled = _config.RuntimePolicy?.JournalEnabled ?? false,
+                DeferredWindowMs = _config.RuntimePolicy?.DeferredWindowMs ?? 0,
+                StreamSampleEvery = _config.RuntimePolicy?.StreamSampleEvery ?? 0,
+                ReadAround = _config.RuntimePolicy?.ReadAround ?? false,
+                ReadAroundBlocks = _config.RuntimePolicy?.ReadAroundBlocks ?? 0,
                 TargetIqn = _config.TargetIqn,
                 ListenEndpoint = ListenEndpoint,
                 ReadCommandsTotal = _disk?.ReadCommandsTotal ?? 0,
@@ -996,6 +1035,8 @@ namespace FlyDisk.Engine
         private string? CheckCloneDisk(HashSet<int> diskNumbersBefore)
         {
             long deadline = Environment.TickCount64 + CloneDiskWaitMs;
+            // 每块克隆盘只自动联机一次：失败后不再反复改系统状态，直接把原问题报给上层。
+            var onlineAttempted = new HashSet<int>();
             while (true)
             {
                 var appeared = new List<PhysicalDiskInfo>();
@@ -1021,7 +1062,63 @@ namespace FlyDisk.Engine
                         // 记下克隆盘号：占用查询要靠它标注"(加速中)"，重新联机的守卫也要用它
                         _cloneDiskNumbers.Clear();
                         foreach (PhysicalDiskInfo disk in appeared) _cloneDiskNumbers.Add(disk.DiskNumber);
+                        return null;
                     }
+
+                    // 系统把克隆盘判成"源盘的冗余路径"时会保持脱机/只读。源盘此刻必须仍是脱机，
+                    // 克隆盘才是唯一在线副本；若源盘已被系统回滚成联机，绝不能把克隆盘也联机
+                    // （两块同签名盘同时在线 = 双写）。读不到属性也按不安全处理。
+                    if (_device == null ||
+                        !_device.TryGetCurrentAttributes(out bool sourceOffline, out _) ||
+                        !sourceOffline)
+                    {
+                        LogService.DebugFile(
+                            "克隆盘检查：源盘不是脱机状态（或属性读不到），拒绝自动联机克隆盘（防止同签名双写）");
+                        return problem;
+                    }
+
+                    bool attempted = false;
+                    foreach (PhysicalDiskInfo disk in appeared)
+                    {
+                        if (disk.IsOnline) continue;
+                        if (!onlineAttempted.Add(disk.DiskNumber)) continue;
+
+                        attempted = true;
+                        LogService.DebugFile(
+                            $"克隆盘检查：磁盘 {disk.DiskNumber} 被系统判为脱机，尝试自动联机一次" +
+                            "（源盘已脱机独占，克隆盘是唯一在线副本）");
+
+                        if (PhysicalDiskHandle.TryOnline(disk.DiskNumber, out string onlineError, isClone: true))
+                        {
+                            Thread.Sleep(500);
+                            try
+                            {
+                                PhysicalDiskInfo after = PhysicalDiskHandle.Probe(disk.DiskNumber);
+                                LogService.DebugFile(
+                                    $"克隆盘检查：自动联机后 磁盘 {disk.DiskNumber} " +
+                                    $"脱机={(after.IsOnline ? "否" : "是")}，只读={(after.IsReadOnly ? "是" : "否")}");
+                            }
+                            catch (Exception ex)
+                            {
+                                LogService.DebugFile(
+                                    $"克隆盘检查：自动联机后复探磁盘 {disk.DiskNumber} 失败：{ex.Message}");
+                            }
+                        }
+                        else
+                        {
+                            LogService.DebugFile(
+                                $"克隆盘检查：磁盘 {disk.DiskNumber} 自动联机失败：{onlineError}");
+                        }
+                    }
+
+                    if (attempted)
+                    {
+                        // 给 partmgr / PnP 半秒沉降，再回到循环顶部重新判定；仍异常时由
+                        // onlineAttempted 挡住重复联机，直接返回原问题。
+                        Thread.Sleep(500);
+                        continue;
+                    }
+
                     return problem;
                 }
 
@@ -1119,11 +1216,42 @@ namespace FlyDisk.Engine
             args.Accept = true;
             LogService.DebugFile($"发起程序登录：{args.InitiatorName}（{args.InitiatorEndPoint}）");
             OnInitiatorConnected?.Invoke(args.InitiatorName, Convert.ToString(args.InitiatorEndPoint) ?? string.Empty);
+
+            // 手动挂载模式：登录事件就是"克隆盘应该出现了"的信号。不能在 target 工作线程上等
+            // （CheckCloneDisk 最多轮询 10 秒），交给线程池；检查会顺带尝试把脱机克隆盘联机一次。
+            if (!_config.EnableAutoIscsiLogin && _manualDisksBeforeMount != null &&
+                Interlocked.Exchange(ref _manualCloneCheckStarted, 1) == 0)
+            {
+                HashSet<int> before = _manualDisksBeforeMount;
+                _ = System.Threading.Tasks.Task.Run(() =>
+                {
+                    try
+                    {
+                        string? problem = CheckCloneDisk(before);
+                        if (problem == null)
+                        {
+                            LogService.DebugFile("手动挂载：克隆盘检查通过");
+                        }
+                        else
+                        {
+                            LogService.DebugFile($"手动挂载：{problem}");
+                            OnCloneDiskIssue?.Invoke(problem);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogService.DebugFile($"手动挂载：克隆盘检查异常（已忽略）：{ex.Message}");
+                    }
+                });
+            }
         }
 
         private void Target_OnSessionTermination(object? sender, SessionTerminationArgs args)
         {
             LogService.DebugFile($"会话结束：{args.InitiatorName}（原因：{args.Reason}）");
+
+            // 手动模式允许用户断开后再连；下一次登录要重新检查（上一次可能已把克隆盘联机）。
+            if (!_config.EnableAutoIscsiLogin) Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
         }
 
         /// <summary>库自己的日志：只落盘 Information 及以上（Warning/Error/Critical/Information）。

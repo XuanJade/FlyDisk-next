@@ -247,3 +247,30 @@ wevtutil qe System /q:"*[System[Provider[@Name='disk']]]" /c:40 /rd:true /f:text
 
 曾经加入、**已全部撤除**的临时实验代码：只脱机不连 iSCSI 的诊断入口、登录前 15 秒等待、VPD 页 0x80 序列号前缀、`persist: false`。
 （`persist` 已改回 `true`。）
+
+## 11. 2026-12-03 复现（USB 移动硬盘）
+
+- 目标盘 G：WDC WD5000LPLX-75ZNTT0，**USB 总线**，500 GB；L2 在 E:（NVMe，disk 0）。
+- 源盘以脱机状态接管后，手动/自动登录得到的克隆盘仍是 Offline + ReadOnly。
+- 系统事件（Get-WinEvent System，13:26:57 / 13:29:41）：
+  - partmgr Event 59：**「由于是磁盘 1 的重复路径，磁盘 3 不会被使用。」**
+  - disk Event 157：磁盘 3 已被意外移除。
+- 结论：Windows 依据磁盘签名/GUID（扇区 0 内生的数据）认定克隆盘是源盘的重复路径；源盘虽然脱机，
+  USB 设备仍在系统里，partmgr 仍把它当作一条现存路径。VPD 序列号前缀实验（§4）对此无效。
+- 同次复现暴露的**独立代码缺陷**：克隆检查失败时只 StopCore、没有登出 iSCSI；整套重试会 new 一个
+  TargetService，新实例没有旧实例的 `_hasSession`，下一次 Login 返回 **0xEFFF003F =
+  ISDSC_TARGET_ALREADY_LOGGED_IN**。日志里能看到第一次 Login=0x00000000，重试时 RemovePortal 成功后
+  Login=0xEFFF003F。
+- 已修（2026-12-03）：
+  1. 克隆盘失败时先 `DisconnectInitiatorWithRetry()` + 等连接消失，再 StopCore；
+  2. `IscsiInitiator.Connect` 在 AddPortal 前先 `CleanupStale`；若 Login 仍返回 0xEFFF003F，
+     清理、重新注册门户、等待 500 ms 后重试一次；
+  3. `CheckCloneDisk` 对脱机的克隆盘尝试自动联机一次（源盘已独占脱机，克隆盘是唯一在线副本），
+     失败不重复；仍异常才按原逻辑报 cloneDiskOffline / cloneDiskReadOnly；
+  4. 手动挂载模式在 `OnAuthorizationRequest` 触发同一套检查，问题通过 `OnCloneDiskIssue` 写进主日志。
+- **实测（2026-12-03 13:54）**：同一台机器重试成功：源盘从脱机起步，CleanupStale 输出
+  loggedOut=0、removePortal rc=0xEFFF0043，随后 Login=0x00000000；克隆盘磁盘 3 **online / 非只读**，
+  未触发 partmgr 59。Speed 模式启动正常，日志确认 L1 85%→95%、L2 保守线 95%、ghost 2.0、顺序流 1/16。
+  说明"先清理残留会话 + 从脱机起步"这条路径有效；本次自动联机尝试没有被用到（克隆盘直接正常）。
+- 仍需注意：若从**联机状态**起步、或重启后 PnP 路径缓存仍在，partmgr 59 仍可能复现。
+  如果自动联机被拒绝，USB 路线就无法在本机同时保留源盘设备与 iSCSI 克隆盘；需改用内置 SATA 硬盘。

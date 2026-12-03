@@ -29,7 +29,8 @@ namespace FlyDisk.Engine
     /// 只需实现大库 <see cref="Disk"/> 抽象类的 4 个成员（<see cref="ReadSectors"/> / <see cref="WriteSectors"/> /
     /// <see cref="BytesPerSector"/> / <see cref="Size"/>）——PDU 编解码、登录协商、SCSI 命令分发全部由 ISCSI 包负责。
     ///
-    /// **读路径**：按 4KB 块逐块查缓存（L1 → L2）；未命中才回源，回源读到整块就回填。
+    /// **读路径**：按块逐块查缓存（L1 → L2）；未命中才回源，回源读到整块就回填。
+    /// 极速模式还会在"连续未命中段 ≥32 块且已到请求末尾"时 read-around 多读一段，只填 L1。
     /// 请求可能与块边界不对齐（MBR 那 512 字节就是一个典型），此时缓存照样可用（只拷需要的那一段），
     /// 未命中时读整块、只把请求覆盖的部分拷给上层。
     ///
@@ -61,6 +62,12 @@ namespace FlyDisk.Engine
         private const int MaxMergedReadBytes = 1024 * 1024;
         private readonly int MaxMergedBlocks;
 
+        // read-around：本次请求的连续未命中段够长、且已读到请求末尾时，再多读 K 块**只填 L1**。
+        // 触发阈值 32 块 = 128 KiB @4K（评审报告 B3 的建议值）；read-around 本身只给极速模式。
+        private const int ReadAroundTriggerBlocks = 32;
+        private readonly bool _readAround;
+        private readonly int _readAroundBlocks;
+
         private readonly IBlockSource _raw;
         private readonly CacheService _cache;
         private readonly byte[] _scratch;               // 单工作线程串行 ⇒ 可复用
@@ -76,13 +83,15 @@ namespace FlyDisk.Engine
         private readonly object _lifecycleLock = new();
         private readonly ManualResetEventSlim _idle = new(true);
 
-        public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize)
+        public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize, CachePolicy policy)
         {
             if (blockSize <= 0) throw new ArgumentOutOfRangeException(nameof(blockSize));
 
             _raw = raw;
             _cache = cache;
             BlockSize = blockSize;
+            _readAround = policy.ReadAround;
+            _readAroundBlocks = Math.Max(0, policy.ReadAroundBlocks);
             // 块可以大到 1 MiB：合并上限至少装得下一块，否则这类配置会退化成"永远不合并"
             MaxMergedBlocks = Math.Max(1, MaxMergedReadBytes / BlockSize);
             _scratch = new byte[blockSize];
@@ -185,7 +194,7 @@ namespace FlyDisk.Engine
                     {
                         if (runBlocks > 0)
                         {
-                            ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd);
+                            ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd, lastBlock);
                             runBlocks = 0;
                         }
                         CopyBlockToResult(_scratch, 0, blockIndex, result, requestStart, requestEnd);
@@ -199,12 +208,12 @@ namespace FlyDisk.Engine
                     // 攒不下就先把这一段发出去（中转缓冲有上限）
                     if (runBlocks >= MaxMergedBlocks)
                     {
-                        ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd);
+                        ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd, lastBlock);
                         runBlocks = 0;
                     }
                 }
 
-                if (runBlocks > 0) ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd);
+                if (runBlocks > 0) ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd, lastBlock);
 
                 Interlocked.Increment(ref _readCommands);
                 Interlocked.Add(ref _readSectors, sectorCount);
@@ -224,7 +233,8 @@ namespace FlyDisk.Engine
         /// 合并的前提是"这整段在源上都是完整块"——盘容量不是 4 KB 整数倍时最后一块只有一部分在源上，
         /// 所以先按 <c>Size / BlockSize</c> 裁掉尾部，剩下的（最多一块）退回单块处理。
         /// </summary>
-        private void ReadMissedRun(long runStart, int runBlocks, byte[] result, long requestStart, long requestEnd)
+        private void ReadMissedRun(long runStart, int runBlocks, byte[] result, long requestStart, long requestEnd,
+                                   long requestLastBlock)
         {
             long wholeBlocks = Size / BlockSize;
             int readable = (int)Math.Min(runBlocks, Math.Max(0, wholeBlocks - runStart));
@@ -247,6 +257,42 @@ namespace FlyDisk.Engine
             {
                 ReadWholeBlockFromDisk(blockIndex, _scratch);
                 CopyBlockToResult(_scratch, 0, blockIndex, result, requestStart, requestEnd);
+            }
+
+            // read-around：只在"这段未命中一直延伸到本次请求末尾"时预读，避免中途分段时
+            // 与请求后面的块重复回源。预读块只进 L1（SetBlockL1Only），不进 L2。
+            if (_readAround && runBlocks >= ReadAroundTriggerBlocks && runStart + runBlocks > requestLastBlock)
+            {
+                TryReadAround(runStart + runBlocks);
+            }
+        }
+
+        /// <summary>
+        /// 顺序读预读：从 <paramref name="startBlock"/> 起再多读一段，**只填 L1**。
+        /// 失败只落诊断日志，绝不影响本次真实读请求——预读是猜测，不能把用户读拖下水。
+        /// </summary>
+        private void TryReadAround(long startBlock)
+        {
+            if (_readAroundBlocks <= 0) return;
+
+            long wholeBlocks = Size / BlockSize;
+            if (startBlock >= wholeBlocks) return;
+            if (!_cache.CanCache()) return;   // L1 已停收（内存水位 / 被关闭）⇒ 预读没有意义
+
+            try
+            {
+                int blocks = (int)Math.Min(wholeBlocks - startBlock, Math.Min(_readAroundBlocks, MaxMergedBlocks));
+                if (blocks <= 0) return;
+
+                _raw.Read(startBlock * BlockSize, _readBuffer, 0, blocks * BlockSize);
+                for (int i = 0; i < blocks; i++)
+                {
+                    _cache.SetBlockL1Only(startBlock + i, _readBuffer, i * BlockSize);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"read-around 预读失败（已忽略，不影响本次读）：{ex.Message}");
             }
         }
 

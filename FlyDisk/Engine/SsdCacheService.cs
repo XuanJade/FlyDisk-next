@@ -124,6 +124,10 @@ namespace FlyDisk.Engine
         private const long MIN_KEEP_FREE_BYTES = 1L * 1024 * 1024 * 1024;
         private const int RING_SLACK = 4;                  // 环形缓冲余量，避免在边界上反复淘汰
 
+        // 顺序流判定阈值：连续 N 块未命中才认为"这是扫描/顺序流"，开始按 1/N 采样准入。
+        // 64 块 = 256 KiB @4K（评审报告 B2 的建议值）；小于它的连续读仍按普通随机路径处理。
+        private const int StreamDetectBlocks = 64;
+
         /// <summary>为缓存盘保留的最小空闲空间（字节）——UI 在"夹取警告"里要说明这个数</summary>
         public static long KeepFreeBytes => MIN_KEEP_FREE_BYTES;
 
@@ -161,6 +165,12 @@ namespace FlyDisk.Engine
         private readonly int _ghostLimit;          // ghost 条目数上限
         private readonly int _fillingReserve;      // 激进期门槛：可用槽位 ≥ 它 ⇒ 回源块一律写 M
         private readonly double _conservativeOccupancy;  // 生效的保守线（占用率，已夹取）——供检查器画水位线
+
+        // ===== 顺序流检测 / 采样准入（两种模式都开；目标端串行执行，故状态无需加锁）=====
+        private readonly bool _streamBypass;
+        private readonly int _streamSampleEvery;
+        private long _streamLastBlock = -1;
+        private int _streamRunLength;
 
         private FileStream? _container;
         private FileStream? _lockFile;             // 单实例锁（两个实例同时写容器会把索引写坏）
@@ -219,7 +229,8 @@ namespace FlyDisk.Engine
 
         #region 构造与统计
 
-        /// <param name="config">配置（用 SsdCachePath / SsdCacheMaxBytes / ghost 倍率）</param>
+        /// <param name="config">配置（用 SsdCachePath / SsdCacheMaxBytes）</param>
+        /// <param name="policy">本次会话的模式策略（L2 保守线 / ghost 倍率 / 顺序流采样）</param>
         /// <param name="source">
         /// 块源的"身份与形状"（<see cref="BlockSourceInfo"/>）：本层从它取**设备身份**，
         /// 并用 <c>WasOnline</c> 判定账本可信度。**它不感知块源在本地还是远端**——
@@ -232,7 +243,7 @@ namespace FlyDisk.Engine
         /// <exception cref="L2LedgerUnusableException">
         /// 账本存在但不可用：不完整 / 不属于本盘 / 盘原本联机 / 上次未正常关服
         /// </exception>
-        public SsdCacheService(DiskConfig config, BlockSourceInfo source, BlockGeometry geometry)
+        public SsdCacheService(DiskConfig config, BlockSourceInfo source, BlockGeometry geometry, CachePolicy policy)
         {
             _dir = Path.GetFullPath(config.SsdCachePath).TrimEnd('\\');
             _deviceIdentity = ComputeDeviceIdentity(source.Model, source.SerialNumber, source.SizeBytes, source.BytesPerSector);
@@ -251,25 +262,29 @@ namespace FlyDisk.Engine
             {
                 _slotCount = ComputeSlotCount(_dir, config.SsdCacheMaxBytes, geometry);
 
-                double ghostFraction = Clamp(config.SsdCacheGhostFraction, 0.0, 4.0);
-                if (Math.Abs(config.SsdCacheGhostFraction - ghostFraction) > 1e-9)
+                double ghostFraction = Clamp(policy.SsdGhostFraction, 0.0, 4.0);
+                if (Math.Abs(policy.SsdGhostFraction - ghostFraction) > 1e-9)
                 {
                     LogService.DebugFile(
-                        $"SSD 二级缓存：ghost 倍率越界已夹取 {config.SsdCacheGhostFraction} → {ghostFraction}");
+                        $"SSD 二级缓存：ghost 倍率越界已夹取 {policy.SsdGhostFraction} → {ghostFraction}");
                 }
                 _mLimit = Math.Max(1, _slotCount);          // S 删掉后整条环都归 M
                 _ghostLimit = (int)(_mLimit * ghostFraction);
 
                 // 保守线（占用率）→ 保留量：占用 80% 与可用 20% 是同一个约束的两种说法。
                 // 夹到 [0.50, 0.99]：低于 50% 会让 L2 几乎一直保守（学不动），等于 1.0 则退化成"永不保守"。
-                double occupancy = Clamp(config.SsdConservativeThreshold, 0.50, 0.99);
-                if (Math.Abs(config.SsdConservativeThreshold - occupancy) > 1e-9)
+                double occupancy = Clamp(policy.SsdConservativeThreshold, 0.50, 0.99);
+                if (Math.Abs(policy.SsdConservativeThreshold - occupancy) > 1e-9)
                 {
                     LogService.DebugFile(
-                        $"SSD 二级缓存：保守线越界已夹取 {config.SsdConservativeThreshold} → {occupancy}");
+                        $"SSD 二级缓存：保守线越界已夹取 {policy.SsdConservativeThreshold} → {occupancy}");
                 }
                 _conservativeOccupancy = occupancy;
                 _fillingReserve = Math.Max(1, (int)(_slotCount * (1.0 - occupancy)));
+
+                // 顺序流采样：两种模式都开；安全 1/8、极速 1/16。0 / 负数按 1 处理（等于不采样）。
+                _streamBypass = policy.StreamBypass;
+                _streamSampleEvery = Math.Max(1, policy.StreamSampleEvery);
 
                 _slotBlockIndex = new long[_slotCount];
                 _slotFlags = new byte[_slotCount];
@@ -346,6 +361,7 @@ namespace FlyDisk.Engine
                     $"{(long)_slotCount / _slotsPerSlab} Slab / 块 {_blockSize} B）" +
                     (loaded && storedSlots != _slotCount ? $"，由上次 {storedSlots} 槽缩放而来" : "") +
                     $" / M={_mLimit} G={_ghostLimit}（保守门槛 {_fillingReserve} 空闲槽 / 保守线 {_conservativeOccupancy:P0}）/ 占用 {UsedSlots} 槽、空洞 {HoleSlots}" +
+                    $" / 模式 {policy.Mode} / 顺序流 {(_streamBypass ? $"1/{_streamSampleEvery}" : "关")}" +
                     $" / 容器 {_containerBytes / 1024 / 1024} MB / 用时 {_loadMs} ms / 身份戳 0x{_containerId:X16}" +
                     (loaded ? "（异常终止会使整层缓存作废）" : "（本次新建空缓存）"));
             }
@@ -1049,13 +1065,19 @@ namespace FlyDisk.Engine
         ///
         /// **准入规则**：可用槽位还在保留量之上（**激进期**）⇒ 回源块来者不拒，先把闲着的容量用起来；
         /// 可用槽位不足之后（**保守期**）⇒ 只收 ghost 命中的块（= 有第二次访问证据的块）。
-        /// 分界值见 <see cref="DiskConfig.SsdConservativeThreshold"/>（占用率形态，与这里的可用槽位是补数关系）。
+        /// 分界值见 <see cref="CachePolicy.SsdConservativeThreshold"/>（占用率形态，与这里的可用槽位是补数关系）。
         /// 前者让第 1 轮跑完时 M 就是满的（第 2 轮启动即有命中），后者让写放大收敛到"被重复访问的块量"。
         /// </summary>
         public void Insert(long blockIndex, byte[] buffer, int offset)
         {
             if (_frozen || !IsEnabled) return;
-            if (TryFindInL2(blockIndex, out int slot))
+
+            bool inL2 = TryFindInL2(blockIndex, out int slot);
+
+            // 顺序流采样：只挡**新块准入**；已在 L2 的块仍要刷新数据（源盘上的新值必须覆盖旧副本）。
+            if (!IsStreamAdmit(blockIndex) && !inL2) return;
+
+            if (inL2)
             {
                 // 已在 M：刷新数据（从盘上读到的才是最新的）并加计数，**不重复入队**（否则队列顺序会被打乱）
                 if (!WriteSlotFrom(slot, buffer, offset))
@@ -1080,6 +1102,29 @@ namespace FlyDisk.Engine
             if (!seen && _freeCount < _fillingReserve) return;
 
             AdmitToM(blockIndex, buffer, offset, resurrect: seen);
+        }
+
+        /// <summary>
+        /// 顺序流检测：连续块号达到 <see cref="StreamDetectBlocks"/> 后，只允许每
+        /// <see cref="_streamSampleEvery"/> 块中的第 1 块进入 L2。
+        ///
+        /// 返回值 = "这一块允许准入"；<c>false</c> 时调用方直接放弃这个**新块**（不写 M、不记 ghost），
+        /// 已在 L2 的块不受影响（仍刷新数据）。状态属于 target 工作线程，命令串行执行，故无需加锁。
+        /// </summary>
+        private bool IsStreamAdmit(long blockIndex)
+        {
+            if (blockIndex == _streamLastBlock + 1)
+            {
+                if (_streamRunLength < int.MaxValue) _streamRunLength++;
+            }
+            else
+            {
+                _streamRunLength = 1;
+            }
+            _streamLastBlock = blockIndex;
+
+            if (!_streamBypass || _streamRunLength < StreamDetectBlocks) return true;
+            return (_streamRunLength % _streamSampleEvery) == 0;
         }
 
         /// <summary>

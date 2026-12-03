@@ -422,6 +422,20 @@ namespace FlyDisk
                     Locale.T("insp.v.connCount", StatText.Num(s.ActiveConnections))));
             }
 
+            // ===== 模式：当前生效的策略（写回 P3 未实现）=====
+            sb.AppendLine();
+            sb.AppendLine(Locale.T("insp.section.mode"));
+            sb.AppendLine(StatText.Line(Locale.T("insp.f.mode"),
+                Locale.T(s.Mode == CacheMode.Speed ? "mode.speed" : "mode.safe")));
+            sb.AppendLine(StatText.Line(Locale.T("insp.f.readPolicy"),
+                s.Mode == CacheMode.Speed
+                    ? Locale.T("insp.v.readPolicySpeed", s.StreamSampleEvery, s.ReadAroundBlocks)
+                    : Locale.T("insp.v.readPolicySafe")));
+            sb.AppendLine(StatText.Line(Locale.T("insp.f.writePolicy"),
+                Locale.T("insp.v.writeThroughOnly")));
+            sb.AppendLine(StatText.Line(Locale.T("insp.f.journal"),
+                s.JournalEnabled ? Locale.T("insp.v.journalConfigured") : Locale.T("insp.v.journalOff")));
+
             // ===== 效果：命中落在哪一层 =====
             ReadOutcomeWindow session = StatText.SessionWindow(s);
             long blocks1M = 1024L * 1024 / (s.BlockSizeBytes > 0 ? s.BlockSizeBytes : ServiceConstants.DefaultBlockSize);

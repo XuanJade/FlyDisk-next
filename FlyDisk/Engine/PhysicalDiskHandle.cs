@@ -365,7 +365,7 @@ namespace FlyDisk.Engine
         /// 且**没有** iSCSI 连接挂着它的克隆盘——否则系统视野里会同时出现两块同签名的盘。
         /// </summary>
         /// <returns>成功 <c>true</c>；失败 <c>false</c> 且 <paramref name="error"/> 给出可读原因（不抛）</returns>
-        public static bool TryOnline(int diskNumber, out string error)
+        public static bool TryOnline(int diskNumber, out string error, bool isClone = false)
         {
             try
             {
@@ -391,8 +391,10 @@ namespace FlyDisk.Engine
                 }
 
                 error = string.Empty;
-                LogService.DebugFile($"磁盘 {diskNumber} 已重新联机（卷与源盘符交回系统；" +
-                                     "该盘从此对别的程序可见，跨重启的 L2 账本会因此被判过期）");
+                LogService.DebugFile(isClone
+                    ? $"克隆盘 {diskNumber} 已尝试联机（iSCSI 会话内设备；停止加速后随会话消失）"
+                    : $"磁盘 {diskNumber} 已重新联机（卷与源盘符交回系统；" +
+                      "该盘从此对别的程序可见，跨重启的 L2 账本会因此被判过期）");
                 return true;
             }
             catch (Exception ex)

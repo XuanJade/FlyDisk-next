@@ -219,8 +219,11 @@ namespace FlyDisk
         private readonly List<RowView> _rowViews = new();
         private RowView? _currentView;
 
+        private readonly Panel _header = new();
         private readonly Panel _rowsPanel = new();
         private readonly FlowLayoutPanel _rows = new();
+        private readonly TextBox _details = new();
+        private readonly ToolTip _tips = new();
         private readonly Label _hdrDisk = new();
         private readonly Label _hdrVolume = new();
         private readonly Label _hdrLimit = new();
@@ -306,12 +309,14 @@ namespace FlyDisk
             Text = Locale.T("l2m.title");
             AutoScaleDimensions = new SizeF(7F, 17F);
             AutoScaleMode = AutoScaleMode.Font;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            // 8 列在 860 宽下状态列经常被截断；改为可调大小，默认给足宽度，并加"选中行详情"。
+            FormBorderStyle = FormBorderStyle.Sizable;
             MinimizeBox = false;
-            MaximizeBox = false;
+            MaximizeBox = true;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(860, 460);
+            ClientSize = new Size(1000, 600);
+            MinimumSize = new Size(900, 540);
 
             BuildLayout();
             BuildButtons();
@@ -362,6 +367,7 @@ namespace FlyDisk
             _hdrMemory.Text = Locale.T("l2m.col.memory");
             _hdrEnabled.Text = Locale.T("l2m.col.enabled");
             _hdrStatus.Text = Locale.T("l2m.col.status");
+            ApplyHeaderTooltips();
             UpdateMemoryTotal();
 
             foreach (RowView view in _rowViews)
@@ -507,23 +513,27 @@ namespace FlyDisk
 
         private void BuildLayout()
         {
-            var header = new Panel { Location = new Point(12, 12), Size = new Size(836, 24) };
-            ConfigureHeader(_hdrDisk, 8, 230, "l2m.col.disk");
-            ConfigureHeader(_hdrVolume, 242, 88, "l2m.col.volume");
-            ConfigureHeader(_hdrLimit, 334, 72, "l2m.col.limit");
-            ConfigureHeader(_hdrUsed, 410, 72, "l2m.col.used");
-            ConfigureHeader(_hdrSectors, 486, 56, "l2m.col.sectors");
-            ConfigureHeader(_hdrMemory, 546, 94, "l2m.col.memory");
-            ConfigureHeader(_hdrEnabled, 644, 32, "l2m.col.enabled");
-            ConfigureHeader(_hdrStatus, 680, 152, "l2m.col.status");
-            header.Controls.AddRange(new Control[]
+            _header.Location = new Point(12, 12);
+            _header.Size = new Size(976, 24);
+            _header.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            ConfigureHeader(_hdrDisk, 8, 210, "l2m.col.disk");
+            ConfigureHeader(_hdrVolume, 222, 92, "l2m.col.volume");
+            ConfigureHeader(_hdrLimit, 318, 84, "l2m.col.limit");
+            ConfigureHeader(_hdrUsed, 406, 88, "l2m.col.used");
+            ConfigureHeader(_hdrSectors, 498, 58, "l2m.col.sectors");
+            ConfigureHeader(_hdrMemory, 560, 100, "l2m.col.memory");
+            ConfigureHeader(_hdrEnabled, 664, 56, "l2m.col.enabled");
+            ConfigureHeader(_hdrStatus, 724, 240, "l2m.col.status");
+            _header.Controls.AddRange(new Control[]
             {
                 _hdrDisk, _hdrVolume, _hdrLimit, _hdrUsed, _hdrSectors, _hdrMemory, _hdrEnabled, _hdrStatus
             });
-            Controls.Add(header);
+            Controls.Add(_header);
+            ApplyHeaderTooltips();
 
             _rowsPanel.Location = new Point(12, 38);
-            _rowsPanel.Size = new Size(836, 332);
+            _rowsPanel.Size = new Size(976, 426);
+            _rowsPanel.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _rowsPanel.AutoScroll = true;
 
             _rows.Location = new Point(0, 0);
@@ -536,8 +546,19 @@ namespace FlyDisk
             _rowsPanel.ClientSizeChanged += (s, e) => ResizeRows();
             Controls.Add(_rowsPanel);
 
-            _lblMemoryTotal.Location = new Point(12, 412);
-            _lblMemoryTotal.Size = new Size(836, 20);
+            _details.Location = new Point(12, 472);
+            _details.Size = new Size(976, 54);
+            _details.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _details.Multiline = true;
+            _details.ReadOnly = true;
+            _details.ScrollBars = ScrollBars.Vertical;
+            _details.TabStop = false;
+            _details.BorderStyle = BorderStyle.FixedSingle;
+            Controls.Add(_details);
+
+            _lblMemoryTotal.Location = new Point(12, 530);
+            _lblMemoryTotal.Size = new Size(976, 20);
+            _lblMemoryTotal.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _lblMemoryTotal.TextAlign = ContentAlignment.MiddleLeft;
             Controls.Add(_lblMemoryTotal);
         }
@@ -546,16 +567,51 @@ namespace FlyDisk
         {
             label.Location = new Point(x, 2);
             label.Size = new Size(width, 20);
-            label.TextAlign = ContentAlignment.MiddleLeft;
+            // 列标题居中：长标题（索引内存 / 上限 (GiB)）不会被右边界裁掉。
+            label.TextAlign = ContentAlignment.MiddleCenter;
             label.Text = Locale.T(key);
+        }
+
+        private void ApplyHeaderTooltips()
+        {
+            _tips.SetToolTip(_hdrDisk, Locale.T("l2m.tip.disk"));
+            _tips.SetToolTip(_hdrVolume, Locale.T("l2m.tip.volume"));
+            _tips.SetToolTip(_hdrLimit, Locale.T("l2m.tip.limit"));
+            _tips.SetToolTip(_hdrUsed, Locale.T("l2m.tip.used"));
+            _tips.SetToolTip(_hdrSectors, Locale.T("l2m.tip.sectors"));
+            _tips.SetToolTip(_hdrMemory, Locale.T("l2m.tip.memory"));
+            _tips.SetToolTip(_hdrEnabled, Locale.T("l2m.tip.enabled"));
+            _tips.SetToolTip(_hdrStatus, Locale.T("l2m.tip.status"));
+        }
+
+        /// <summary>让盘 / 卷下拉项的文本居中；窄列只截断显示，ToolTip 与下拉宽度负责看全。</summary>
+        private static void DrawCenteredComboItem(object? sender, DrawItemEventArgs e)
+        {
+            if (sender is not ComboBox combo || e.Index < 0) return;
+
+            // 不用 e.DrawBackground：深色主题下它可能按系统色刷白底；直接用控件自己的底色。
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            Color background = selected ? SystemColors.Highlight : combo.BackColor;
+            Color foreground = selected ? SystemColors.HighlightText : (combo.Enabled ? combo.ForeColor : SystemColors.GrayText);
+            using (var brush = new SolidBrush(background))
+            {
+                e.Graphics.FillRectangle(brush, e.Bounds);
+            }
+
+            string text = combo.Items[e.Index]?.ToString() ?? string.Empty;
+            TextRenderer.DrawText(e.Graphics, text, combo.Font, e.Bounds, foreground,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (selected) e.DrawFocusRectangle();
         }
 
         private void BuildButtons()
         {
             void Place(Button button, int x, int width)
             {
-                button.Location = new Point(x, 375);
+                button.Location = new Point(x, 560);
                 button.Size = new Size(width, 30);
+                button.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
                 button.UseVisualStyleBackColor = true;
                 Controls.Add(button);
             }
@@ -564,8 +620,18 @@ namespace FlyDisk
             Place(_delete, 110, 90);
             Place(_clear, 208, 130);
             Place(_open, 346, 100);
-            Place(_cancel, 646, 90);
-            Place(_ok, 744, 90);
+
+            _cancel.Location = new Point(778, 560);
+            _cancel.Size = new Size(100, 30);
+            _cancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _cancel.UseVisualStyleBackColor = true;
+            Controls.Add(_cancel);
+
+            _ok.Location = new Point(886, 560);
+            _ok.Size = new Size(100, 30);
+            _ok.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _ok.UseVisualStyleBackColor = true;
+            Controls.Add(_ok);
 
             _add.Click += (s, e) => AddNewRow();
             _delete.Click += (s, e) => DeleteCurrentRow();
@@ -733,12 +799,20 @@ namespace FlyDisk
         private static bool IsScannedUnmapped(Row row)
             => !row.IsConfig && row.CacheDirectory.Length > 0 && row.DiskIdentity.Length == 0;
 
-        private int RowWidth => Math.Max(600, _rowsPanel.ClientSize.Width - 4);
+        private int RowWidth => Math.Max(836, _rowsPanel.ClientSize.Width - 4);
 
         private void ResizeRows()
         {
             int width = RowWidth;
-            foreach (RowView view in _rowViews) view.Container.Width = width;
+            _header.Width = Math.Max(836, _rowsPanel.ClientSize.Width);
+            int statusWidth = Math.Max(104, width - 732);
+            _hdrStatus.Width = statusWidth;
+
+            foreach (RowView view in _rowViews)
+            {
+                view.Container.Width = width;
+                view.Status.Width = statusWidth;
+            }
         }
 
         private RowView AddRowView(Row row)
@@ -755,63 +829,78 @@ namespace FlyDisk
             view.Disk = new ComboBox
             {
                 Location = new Point(8, 3),
-                Size = new Size(230, 24),
+                Size = new Size(210, 24),
+                DropDownWidth = 460,   // 下拉列表里放全盘名（窄列只显示截断名，靠 ToolTip 看全）
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 FlatStyle = FlatStyle.Flat,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = 20,
             };
             view.DiskPrompt = new Label
             {
                 Location = new Point(12, 6),
-                Size = new Size(198, 18),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Size = new Size(202, 18),
+                TextAlign = ContentAlignment.MiddleCenter,
                 Text = Locale.T("l2m.pickDisk"),
                 Cursor = Cursors.Hand,
             };
             view.DiskText = new Label
             {
                 Location = new Point(8, 3),
-                Size = new Size(230, 24),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Size = new Size(210, 24),
+                TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
             };
             view.Volume = new ComboBox
             {
-                Location = new Point(242, 3),
-                Size = new Size(88, 24),
+                Location = new Point(222, 3),
+                Size = new Size(92, 24),
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 FlatStyle = FlatStyle.Flat,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = 20,
             };
             view.VolumeText = new Label
             {
-                Location = new Point(242, 3),
-                Size = new Size(88, 24),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(222, 3),
+                Size = new Size(92, 24),
+                TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
             };
-            view.Limit = new TextBox { Location = new Point(334, 3), Size = new Size(72, 24) };
+            view.Limit = new TextBox
+            {
+                Location = new Point(318, 3),
+                Size = new Size(84, 24),
+                TextAlign = HorizontalAlignment.Center,
+            };
             view.Used = new Label
             {
-                Location = new Point(410, 7),
-                Size = new Size(72, 20),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(406, 7),
+                Size = new Size(88, 20),
+                TextAlign = ContentAlignment.MiddleCenter,
             };
-            view.Sectors = new TextBox { Location = new Point(486, 3), Size = new Size(56, 24) };
+            view.Sectors = new TextBox
+            {
+                Location = new Point(498, 3),
+                Size = new Size(58, 24),
+                TextAlign = HorizontalAlignment.Center,
+            };
             view.Memory = new Label
             {
-                Location = new Point(546, 7),
-                Size = new Size(94, 20),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(560, 7),
+                Size = new Size(100, 20),
+                TextAlign = ContentAlignment.MiddleCenter,
             };
             view.Status = new Label
             {
-                Location = new Point(680, 7),
-                Size = new Size(152, 20),
-                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(724, 7),
+                Size = new Size(240, 20),
+                TextAlign = ContentAlignment.MiddleCenter,
                 AutoEllipsis = true,
             };
             view.EnableBox = new CheckBox
             {
-                Location = new Point(644, 5),
+                Location = new Point(682, 5),
                 Size = new Size(20, 20),
                 Checked = row.Enabled,
                 CheckAlign = ContentAlignment.MiddleCenter,
@@ -888,6 +977,8 @@ namespace FlyDisk
             view.Sectors.TextChanged += (s, e) => SectorsTextChanged(view);
             view.Sectors.Leave += (s, e) => NormalizeSectors(view);
 
+            view.Disk.DrawItem += DrawCenteredComboItem;
+            view.Volume.DrawItem += DrawCenteredComboItem;
             view.Disk.Enter += (s, e) => SelectView(view);
             view.Volume.Enter += (s, e) => SelectView(view);
             view.Limit.Enter += (s, e) => SelectView(view);
@@ -898,6 +989,7 @@ namespace FlyDisk
                 row.Enabled = view.EnableBox.Checked;
                 row.Status = row.Enabled ? row.StatusEnabled : row.StatusDisabled;
                 view.Status.Text = row.Status;
+                _tips.SetToolTip(view.Status, row.Status);
                 UpdateMemoryTotal();
             };
             view.Used.Click += (s, e) => SelectView(view);
@@ -916,6 +1008,18 @@ namespace FlyDisk
             StylePrompt(view);
             UpdateDiskPrompt(view);
 
+            _tips.SetToolTip(view.Disk, Locale.T("l2m.tip.disk"));
+            _tips.SetToolTip(view.DiskText, row.DiskIdentity);
+            _tips.SetToolTip(view.DiskPrompt, Locale.T("l2m.tip.disk"));
+            _tips.SetToolTip(view.Volume, Locale.T("l2m.tip.volume"));
+            _tips.SetToolTip(view.VolumeText, row.CacheVolume);
+            _tips.SetToolTip(view.Limit, Locale.T("l2m.tip.limit"));
+            _tips.SetToolTip(view.Used, Locale.T("l2m.tip.used"));
+            _tips.SetToolTip(view.Sectors, Locale.T("l2m.tip.sectors"));
+            _tips.SetToolTip(view.Memory, Locale.T("l2m.tip.memory"));
+            _tips.SetToolTip(view.EnableBox, Locale.T("l2m.tip.enabled"));
+            _tips.SetToolTip(view.Status, row.Status);
+
             _rows.Controls.Add(view.Container);
             _rowViews.Add(view);
             return view;
@@ -931,6 +1035,7 @@ namespace FlyDisk
                     ? palette.SelectionBg
                     : palette.WindowBg;
             }
+            UpdateDetails();
         }
 
         /// <summary>提示标签要贴住盘下拉的底色，并跟随主题（主题刷新后需重调）</summary>
@@ -1123,7 +1228,11 @@ namespace FlyDisk
 
             // 配置不完整时状态必须是「待配置」；补全后恢复该行原本的状态（正常 / 待校验 / 未启用）。
             // 扫描到的未配置行（"请插入属于它的硬盘…"）不因编辑上限而改状态。
-            if (!view.Data.IsConfig) return;
+            if (!view.Data.IsConfig)
+            {
+                UpdateDetails();
+                return;
+            }
             string volume = view.Volume.SelectedItem as string ?? string.Empty;
             bool complete = view.Data.DiskIdentity.Length > 0 && volume.Length > 0 && view.Data.MaxBytes > 0;
             view.Data.Status = complete
@@ -1133,6 +1242,7 @@ namespace FlyDisk
 
             // 只有上限**真的变了**才强制重算块大小——仅仅点进输入框再离开不该改动块大小
             if (view.Data.MaxBytes != previousMaxBytes) ApplyAutoSectors(view);
+            else UpdateDetails();
         }
 
         /// <summary>索引内存估算：槽数 × 每块开销（槽数 = 上限 ÷ 块字节）</summary>
@@ -1173,6 +1283,24 @@ namespace FlyDisk
                     (total * 100.0 / mem.TotalPhysicalBytes).ToString("0.0", CultureInfo.CurrentCulture) + "%");
             }
             _lblMemoryTotal.Text = text;
+            UpdateDetails();
+        }
+
+        /// <summary>选中行详情：把 8 列里容易被截断的完整信息集中到窗口底部，可选中复制。</summary>
+        private void UpdateDetails()
+        {
+            RowView? view = _currentView;
+            if (view == null)
+            {
+                _details.Text = string.Empty;
+                return;
+            }
+
+            Row row = view.Data;
+            string enabled = row.Enabled ? Locale.T("insp.w.enabled") : Locale.T("insp.w.notEnabled");
+            _details.Text = Locale.T("l2m.details",
+                Describe(row), row.CacheVolume, view.Limit.Text, view.Used.Text,
+                view.Sectors.Text, view.Memory.Text, enabled, row.Status);
         }
 
         /// <summary>5% 自动规则：按物理内存给出建议的每块扇区数（2 的幂），写回该行</summary>

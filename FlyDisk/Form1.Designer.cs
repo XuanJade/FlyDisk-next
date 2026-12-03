@@ -49,10 +49,10 @@ namespace FlyDisk
             txtLog = new TextBox();
             statusStrip1 = new StatusStrip();
             lblTargetStatus = new ToolStripStatusLabel();
+            lblModeStatus = new ToolStripStatusLabel();
             menuStrip1 = new MenuStrip();
             设置ToolStripMenuItem = new ToolStripMenuItem();
             检查器ToolStripMenuItem = new ToolStripMenuItem();
-            labelTitle = new Label();
             labelSubtitle = new Label();
             lblStarHint = new Label();
             lblBadgePlaceholder = new Label();
@@ -64,11 +64,14 @@ namespace FlyDisk
             // 
             // btnStartStop
             // 
-            btnStartStop.Location = new Point(12, 141);
+            btnStartStop.Font = new Font("Microsoft YaHei UI", 18F, FontStyle.Bold, GraphicsUnit.Point, 134);
+            btnStartStop.Location = new Point(16, 88);
             btnStartStop.Name = "btnStartStop";
-            btnStartStop.Size = new Size(560, 50);
+            btnStartStop.Size = new Size(748, 64);
             btnStartStop.TabIndex = 1;
             btnStartStop.Text = "启动";
+            btnStartStop.TextAlign = ContentAlignment.MiddleCenter;
+            btnStartStop.AutoEllipsis = true;
             btnStartStop.UseVisualStyleBackColor = true;
             btnStartStop.Click += btnStartStop_Click;
             // 
@@ -76,20 +79,20 @@ namespace FlyDisk
             // 
             txtLog.BackColor = Color.White;
             txtLog.ForeColor = Color.Black;
-            txtLog.Location = new Point(12, 197);
+            txtLog.Location = new Point(16, 170);
             txtLog.Multiline = true;
             txtLog.Name = "txtLog";
             txtLog.ReadOnly = true;
             txtLog.ScrollBars = ScrollBars.Vertical;
-            txtLog.Size = new Size(560, 143);
+            txtLog.Size = new Size(748, 168);
             txtLog.TabIndex = 2;
             // 
             // statusStrip1
             // 
-            statusStrip1.Items.AddRange(new ToolStripItem[] { lblTargetStatus });
-            statusStrip1.Location = new Point(0, 350);
+            statusStrip1.Items.AddRange(new ToolStripItem[] { lblTargetStatus, lblModeStatus });
+            statusStrip1.Location = new Point(0, 378);
             statusStrip1.Name = "statusStrip1";
-            statusStrip1.Size = new Size(584, 22);
+            statusStrip1.Size = new Size(780, 22);
             statusStrip1.TabIndex = 3;
             statusStrip1.Text = "statusStrip1";
             // 
@@ -97,14 +100,23 @@ namespace FlyDisk
             // 
             lblTargetStatus.Name = "lblTargetStatus";
             lblTargetStatus.Size = new Size(77, 17);
+            lblTargetStatus.Spring = true;
             lblTargetStatus.Text = "iSCSI 未监听";
-            // 
+            //
+            // lblModeStatus
+            //
+            lblModeStatus.Name = "lblModeStatus";
+            lblModeStatus.Size = new Size(77, 17);
+            lblModeStatus.Text = "未加速";
+            lblModeStatus.TextAlign = ContentAlignment.MiddleRight;
+            //
             // menuStrip1
-            // 
+            //
             menuStrip1.Items.AddRange(new ToolStripItem[] { 设置ToolStripMenuItem, 检查器ToolStripMenuItem });
+            menuStrip1.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Regular, GraphicsUnit.Point, 134);
             menuStrip1.Location = new Point(0, 0);
             menuStrip1.Name = "menuStrip1";
-            menuStrip1.Size = new Size(584, 25);
+            menuStrip1.Size = new Size(780, 31);
             menuStrip1.TabIndex = 4;
             menuStrip1.Text = "menuStrip1";
             // 
@@ -120,25 +132,17 @@ namespace FlyDisk
             检查器ToolStripMenuItem.Size = new Size(56, 21);
             检查器ToolStripMenuItem.Text = "检查器";
             // 
-            // labelTitle
             // 
-            labelTitle.Font = new Font("Microsoft YaHei UI", 14.25F, FontStyle.Regular, GraphicsUnit.Point, 134);
-            labelTitle.Location = new Point(0, 40);
-            labelTitle.Name = "labelTitle";
-            labelTitle.Size = new Size(584, 52);
-            labelTitle.TabIndex = 5;
-            labelTitle.Text = "FlyDisk";
-            labelTitle.TextAlign = ContentAlignment.MiddleCenter;
+            // labelSubtitle（主标题已移除：副标题直接居中，给启动按钮让出空间）
             // 
-            // labelSubtitle
-            // 
-            labelSubtitle.AutoSize = true;
+            labelSubtitle.AutoSize = false;
             labelSubtitle.ForeColor = Color.Gray;
-            labelSubtitle.Location = new Point(292, 92);
+            labelSubtitle.Location = new Point(0, 48);
             labelSubtitle.Name = "labelSubtitle";
-            labelSubtitle.Size = new Size(146, 17);
+            labelSubtitle.Size = new Size(780, 24);
             labelSubtitle.TabIndex = 6;
-            labelSubtitle.Text = "—— 机械硬盘块级加速器";
+            labelSubtitle.Text = "机械硬盘块级加速器";
+            labelSubtitle.TextAlign = ContentAlignment.MiddleCenter;
             // 
             // lblStarHint
             // 
@@ -180,9 +184,8 @@ namespace FlyDisk
             // 
             AutoScaleDimensions = new SizeF(7F, 17F);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(584, 402);
+            ClientSize = new Size(780, 430);
             Controls.Add(labelSubtitle);
-            Controls.Add(labelTitle);
             Controls.Add(statusStrip1);
             Controls.Add(menuStrip1);
             Controls.Add(txtLog);
@@ -213,10 +216,10 @@ namespace FlyDisk
         private System.Windows.Forms.TextBox txtLog;
         private System.Windows.Forms.StatusStrip statusStrip1;
         private System.Windows.Forms.ToolStripStatusLabel lblTargetStatus;
+        private System.Windows.Forms.ToolStripStatusLabel lblModeStatus;
         private MenuStrip menuStrip1;
         private ToolStripMenuItem 设置ToolStripMenuItem;
         private ToolStripMenuItem 检查器ToolStripMenuItem;
-        private Label labelTitle;
         private Label labelSubtitle;
         private Label lblStarHint;
         private Label lblBadgePlaceholder;

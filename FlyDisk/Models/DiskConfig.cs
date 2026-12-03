@@ -118,6 +118,14 @@ namespace FlyDisk.Models
         [System.Text.Json.Serialization.JsonIgnore]
         public long SsdCacheMaxBytes { get; set; } = L2DiskConfig.DefaultMaxBytes;
 
+        /// <summary>
+        /// **运行期**：本次会话的模式策略（不落盘）。由 `Form1.BuildSessionConfig` 在会话创建时
+        /// 按该盘的 `DiskModes` 条目解析一次；P0-PR1 只用于诊断日志，PR2 起才由引擎消费。
+        /// 远程形态固定为安全模式，不会为 null。
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public CachePolicy? RuntimePolicy { get; set; }
+
         // ===== 界面 =====
 
         /// <summary>
@@ -159,6 +167,15 @@ namespace FlyDisk.Models
 
         /// <summary>上次配对的对端地址（`主机:端口`）——只是地址输入框的记忆</summary>
         public string RemotePeerAddress { get; set; } = string.Empty;
+
+        // ===== 双模式（每盘）=====
+
+        /// <summary>
+        /// **每块盘**的模式配置（`DiskModeConfig`）：盘身份 + safe/speed + 日志写回 + 写回窗口。
+        /// 没有条目的盘 = 安全模式；程序不会为未配置的盘自动写条目。
+        /// 旧 config.json 没有这个字段 ⇒ 空列表 ⇒ 全部安全模式；**不升 SchemaVersion**。
+        /// </summary>
+        public List<DiskModeConfig> DiskModes { get; set; } = new();
 
         // ===== L1 内存缓存 =====
 

@@ -411,6 +411,7 @@
                 <ul>
                     <li class="toc-h3"><a href="#mainui-zh">主界面说明</a></li>
                     <li class="toc-h3"><a href="#start-zh">启动加速与选盘</a></li>
+                    <li class="toc-h3"><a href="#modes-zh">两种模式</a></li>
                     <li class="toc-h3"><a href="#settings-zh">设置界面</a></li>
                     <li class="toc-h3"><a href="#inspector-zh">检查器</a></li>
                     <li class="toc-h3"><a href="#verify-zh">校验 L2</a></li>
@@ -576,7 +577,7 @@
 
 <table>
     <tr><th>区域</th><th>作用</th></tr>
-    <tr><td>菜单栏</td><td>设置 / 检查器 / 校验 L2 / 重新联机硬盘 / 占用查询 / 远程 / 🌍 语言。加速运行中，部分入口会暂时禁用。</td></tr>
+    <tr><td>菜单栏</td><td>设置 / 模式 / 检查器 / L2 管理 / 校验 L2 / 重新联机硬盘 / 占用查询 / 远程 / 🌍 语言。加速运行中，部分入口会暂时禁用。</td></tr>
     <tr><td>主按钮</td><td>「启动加速」↔「停止加速」等。负责主要功能。</td></tr>
     <tr><td>状态行</td><td>显示 iSCSI 地址、当前连接数、链路状态等少量运行状态指示信息。</td></tr>
 <tr><td>日志区</td><td>运行过程中的提示与错误。</td></tr>
@@ -613,6 +614,15 @@
 </ul>
 <p>「校验 L2」同样会在打开校验窗口前做一次检查（校验也要把源盘脱机），选项为「继续校验 / 终止校验」。</p>
 
+<h2 id="modes-zh">两种模式（安全 / 极速）</h2>
+<p>点击菜单栏的「<strong>模式</strong>」直接打开模式管理，按盘设置；未配置的盘默认<strong>安全模式</strong>。为避免启停竞态，<strong>加速运行中不能改模式</strong>，保存后下一次启动生效。</p>
+<ul>
+    <li><strong>安全模式</strong>：写透传 + 保守读；适合文档、邮件、账本等不能丢的数据。</li>
+    <li><strong>极速模式</strong>：当前只启用<strong>读侧</strong>——L2 激进准入、顺序流采样 1/16、read-around 32 块（只填 L1）。<strong>写回（延迟写）尚未实现</strong>，写入仍是写透传；不要因为名字以为 4K 随机写已经加速。</li>
+    <li><strong>掉电保护 / 写回窗口</strong>：可以先在模式管理里保存；写回在 P3 实现后才真正生效。</li>
+    <li>极速模式固定 L1 水位 85% / 95%、L2 保守线 95%、ghost 2.0；设置页里的 L1 / L2 调参只影响安全模式。</li>
+    <li>状态栏会显示「安全 N · 极速 M」；检查器详细页也会列出当前会话的模式与读/写策略。</li>
+</ul>
 <h2 id="settings-zh">设置界面</h2>
 <p>通过菜单「<strong>设置</strong>」打开，窗口分「<strong>基础</strong>」（左）与「<strong>高级</strong>」（右）两栏。</p>
 
@@ -622,6 +632,7 @@
     <li><strong>开始淘汰阈值（整机内存使用率）</strong>：默认 <code>80%</code>。系统内存使用率超过它时，开始淘汰冷块以释放内存。</li>
     <li><strong>停止缓存阈值（整机内存使用率）</strong>：默认 <code>90%</code>。若数据量过大无法及时淘汰，超过它时暂停接受新的缓存数据。需保持「淘汰 &lt; 停止」。</li>
     <li><strong>L2 摘要 + 「L2 管理」</strong>：这里只显示"已为几块盘配置 L2、合计上限"，具体的 L2 所在卷与上限在「L2 管理」里按盘维护（见下）。</li>
+    <li><strong>「模式管理」</strong>：与 L2 管理并排，按盘选择安全 / 极速；它有自己的「确定」，点确定后立即生效并保存，不随设置窗口的「取消」回滚。</li>
     <li><strong>预计额外内存</strong>：除了缓存占用的部分外，为了加速所必须的内存占用。调整参数时请避免这个数字占用你的太多内存。由于实际使用时缓存会动态变化等，计算结果仅供参考。</li>
 </ul>
 
@@ -650,6 +661,7 @@
     <li><strong>清空缓存内容</strong>：保留配置，只删缓存内容，实占归 0；下次加速会自动重建。</li>
     
     
+    <li><strong>选中一行</strong>后，窗口底部会显示这一行的完整详情（盘、卷、上限、实占、块大小、索引内存、启用、状态），列太窄时也可以在这里看全并复制。</li>
     <li>修改完成后点<strong>「确定」</strong>保存，「取消」或直接关闭窗口不生效。</li>
 </ul>
 <p class="tip">&nbsp;L2 文件不会预先占满空间上限：随实际写入逐步增长，用多少占多少，未用到的空间用户仍可自由使用。</p>
@@ -860,7 +872,8 @@
                 <ul>
                     <li class="toc-h3"><a href="#mainui-en">Main Window</a></li>
                     <li class="toc-h3"><a href="#start-en">Starting &amp; Choosing a Disk</a></li>
-                    <li class="toc-h3"><a href="#settings-en">Settings</a></li>
+                    <li class="toc-h3"><a href="#modes-en">Two Modes</a></li>
+  <li class="toc-h3"><a href="#settings-en">Settings</a></li>
                     <li class="toc-h3"><a href="#inspector-en">Inspector</a></li>
                     <li class="toc-h3"><a href="#verify-en">Verify L2</a></li>
                     <li class="toc-h3"><a href="#reonline-en">Re-online a Disk</a></li>
@@ -1024,7 +1037,7 @@
 
 <table>
     <tr><th>Area</th><th>Purpose</th></tr>
-    <tr><td>Menu bar</td><td>Settings / Inspector / Verify L2 / Re-online Disk / Disk Usage / Remote / 🌍 Language. Some entries are temporarily disabled while acceleration is running.</td></tr>
+    <tr><td>Menu bar</td><td>Settings / Mode / Inspector / L2 Management / Verify L2 / Re-online Disk / Disk Usage / Remote / 🌍 Language. Some entries are temporarily disabled while acceleration is running.</td></tr>
     <tr><td>Main button</td><td>"Start Acceleration" ↔ "Stop Acceleration", etc. Handles the main functions.</td></tr>
     <tr><td>Status line</td><td>Shows a few run-state indicators such as the iSCSI address, the current connection count and the link state.</td></tr>
     <tr><td>Log box</td><td>Notices and errors during operation.</td></tr>
@@ -1062,6 +1075,15 @@
 </ul>
 <p>"Verify L2" performs the same check before opening the verification window (verification also takes the source disk offline), with "Continue Verification / Abort Verification".</p>
 
+<h2 id="modes-en">Two Modes (Safe / Speed)</h2>
+<p>Click "<strong>Mode</strong>" in the menu bar to open Mode Management directly and set modes per disk. A disk without an entry defaults to <strong>Safe</strong>. To avoid start/stop races, modes <strong>cannot be changed while acceleration is running</strong>; saved changes apply on the next start.</p>
+<ul>
+    <li><strong>Safe</strong>: write-through + conservative reads; for documents, mail, ledgers and anything you cannot lose.</li>
+    <li><strong>Speed</strong>: currently enables the <strong>read side only</strong> — aggressive L2 admission, sequential-stream sampling 1/16, and 32-block read-around (L1 only). <strong>Write-back (deferred writes) is not implemented yet</strong>; writes are still write-through. Do not assume 4K random writes are accelerated just from the name.</li>
+    <li><strong>Power-loss protection / write window</strong>: can be pre-saved in Mode Management; they take effect only when write-back lands in P3.</li>
+    <li>Speed mode fixes L1 watermarks 85% / 95%, L2 conservative line 95%, ghost 2.0; the L1/L2 tuning fields in Settings affect Safe mode only.</li>
+    <li>The status bar shows "Safe N · Speed M"; the Inspector detail page also lists the session mode and read/write policies.</li>
+</ul>
 <h2 id="settings-en">Settings</h2>
 <p>Open it from the "<strong>Settings</strong>" menu. The window has two columns: <strong>Basic</strong> (left) and <strong>Advanced</strong> (right).</p>
 
@@ -1071,6 +1093,7 @@
     <li><strong>Eviction start threshold (overall system memory usage)</strong>: default <code>80%</code>. When system memory usage exceeds it, cold blocks start being evicted to free memory.</li>
     <li><strong>Stop caching threshold (overall system memory usage)</strong>: default <code>90%</code>. If too much data cannot be evicted in time and usage exceeds it, new cache data stops being accepted. Keep "eviction &lt; stop".</li>
     <li><strong>L2 summary + "L2 Management"</strong>: only shows how many disks have L2 configured and their total limit; per-disk volumes and limits are maintained in "L2 Management" (see below).</li>
+    <li><strong>"Mode Management"</strong>: next to L2 Management; choose Safe / Speed per disk. It has its own "OK" which applies and saves immediately; cancelling Settings does not roll it back.</li>
     <li><strong>Estimated extra memory</strong>: memory required for acceleration in addition to the cache itself. Avoid letting this number take too much of your RAM; actual cache usage changes dynamically, so the result is only an estimate.</li>
 </ul>
 
@@ -1096,6 +1119,7 @@
     <li><strong>New</strong>: appends an empty row; choose a disk, an L2 volume and a limit.</li>
     <li><strong>Delete</strong>: removes this row <strong>and deletes its cache file</strong>, freeing disk space.</li>
     <li><strong>Clear cache content</strong>: keeps the configuration, deletes only the cached content, and resets "Used" to 0; it is rebuilt on the next acceleration.</li>
+    <li><strong>Selecting a row</strong> shows its full details at the bottom (disk, volume, limit, used, block size, index memory, enabled, status); if a column is too narrow, read or copy it there.</li>
     <li>Click <strong>"OK"</strong> to save; "Cancel" or closing the window directly discards the changes.</li>
 </ul>
 <p class="tip">&nbsp;The L2 file does not fill the whole limit up front: it grows with actual writes, uses only as much as it needs, and the unused space remains available to you.</p>

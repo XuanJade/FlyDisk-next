@@ -29,9 +29,9 @@
 
 | 层 | 命名空间 | 主要内容 |
 | --- | --- | --- |
-| 界面层 | `FlyDisk` | `Form1`（启停 + 状态栏 + 菜单 + 日志 + **L2 启动前预检**）、`Settings`（基础/高级两栏）、`Inspector`（多盘可选盘）、`RemoteForm`、`PickerForm`（通用选择框；「启动加速」的多选模式带复选框）、`L2Manage`（每盘 L2 配置表）、`L2Verify` 的 UI 部分、`HelpDocument`、`UpdateService`、`Program` |
+| 界面层 | `FlyDisk` | `Form1`（启停 + 状态栏 + 菜单 + 日志 + **L2 启动前预检**）、`Settings`（基础/高级两栏）、`Inspector`（多盘可选盘）、`RemoteForm`、`PickerForm`（通用选择框；「启动加速」的多选模式带复选框）、`L2Manage`（每盘 L2 配置表）、`ModeManage`（每盘安全/极速配置表）、`L2Verify` 的 UI 部分、`HelpDocument`、`UpdateService`、`Program` |
 | 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`RemotePeer` / `RemoteProtocol`、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier` |
-| 模型层 | `FlyDisk.Models` | `DiskConfig`、`CacheStats`、`ConfigService`、`ServiceConstants` |
+| 模型层 | `FlyDisk.Models` | `DiskConfig` / `DiskModeConfig` / `CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
 | 主题层 | `FlyDisk.Theming` | `ThemeManager` / `ThemePalette` / `ThemedForm` / `ThemedTabControl` / `AppIcon` / `ShortcutIcon`（浅色 / 深色） |
 | 本地化 | `FlyDisk.Localization` | `Locale` / `LocalizationManager`（zh-CN / en-US） |
 
@@ -105,7 +105,8 @@
   `IsPersistent = false`（为真会写持久登录、与本程序全权管生管死冲突）。
   **登录失败 = 启动失败（不可恢复）**：`TargetService` 抛 `IscsiAutoLoginException`，整批启动终止、盘恢复成打开前的样子，
   消息里引导用户到设置关闭「启用自动 iSCSI 登录」后重试并手动挂载。设置项 `DiskConfig.EnableAutoIscsiLogin`
-  （默认开）关闭时 target 照常 listen、不做登录也不做克隆盘检查，由用户到「iSCSI 发起程序」手动连接。
+  （默认开）关闭时 target 照常 listen、不做自动登录，由用户到「iSCSI 发起程序」手动连接；
+  手动登录成功后由 `OnAuthorizationRequest` 触发同一套克隆盘检查（含一次自动联机尝试），问题写进主日志。
 - **多盘同时加速（2026-10-13 落地；路线 A：多实例）**：主界面「启动加速」的选盘框可**多选**，选几块就同时加速几块。
   口径（改动集中在 `Form1`，引擎只改一处必须改的）：
   - **一块盘 = 一个 `TargetService` 实例**（`Form1.Session`）：所有盘（**包括第一块**）都走同一个 `CreateSession`，
@@ -118,6 +119,10 @@
     失败原因**聚合成一次弹窗**。**不允许"部分成功"**——那等于静默回退，用户会以为整批都加速了。
   - **克隆盘检查是会话级的**：每个会话登录后立刻检查"本次登录新出现的盘"（≥1 块且全部 online、非只读）；
     自己登录的那块盘没出现 ⇒ `engine.start.cloneDiskNotAppeared`；出现但被判脱机/只读 ⇒ `cloneDiskOffline` / `cloneDiskReadOnly`。
+    出现但脱机时**先尝试一次自动联机**（源盘已脱机独占，克隆盘是唯一在线副本；失败不再重复），仍异常才报。
+    **克隆盘失败时必须先摘除 iSCSI 会话再停 target**；下一次 `Connect` 会先 `CleanupStale`，
+    若仍返回 `0xEFFF003F`（ISDSC_TARGET_ALREADY_LOGGED_IN）再清理并重试一次——新 `TargetService` 没有旧实例的会话句柄，
+    不这样做整套重试会必然撞这个错误。手动挂载模式下由登录事件触发同一次检查，问题写进主日志。
   - **整套重试只针对克隆盘类失败**（`IscsiCloneCheckException`）：停止全部已起会话 → 等 1 秒 → **不重跑 L2 预检**
     （用户已拍过板）→ 重跑整批一次；其余失败（含登录失败）一律直接终止。
   - **检查器覆盖所有会话**：简要页顶部有「选择盘」下拉（只有一块盘时隐藏）；详细页依次列出**所有盘**的完整信息，
@@ -138,6 +143,7 @@
 - **淘汰**：LRU——「时间桶 + 自排序队列」，在 `AcquireSlot` 里按需增量摘一批（O(K)，无需后台线程），另有 1 秒水位节拍主动摘最冷块。
   **L1 查找 / 提升 / 拷贝 / 失效共用 `_wheelLock`**，不得依赖宽限期保护裸指针；槽位带所属 Slab 与槽号，归还为 O(1)。
 - **水位**：`EvictionThreshold`（默认 0.8，超线触发淘汰）必须小于 `StopCachingThreshold`（默认 0.9，超线只透传不缓存）。
+  两者由本次会话的 `CachePolicy` 提供：安全模式取 `config` 现值，极速模式固定 0.85 / 0.95（见 §2.7）。
   **Slab 归还系统**是水位能真回落的唯一办法（空闲链按 Slab 分组，整块空闲即 `NativeMemory.Free`）。
 - **没有**「手动清空 / 归还 Slab」的入口；若将来要做，按「界面按钮 + 引擎方法」实现，不要恢复死代码。
 
@@ -149,8 +155,11 @@
   扩展时用 `SetFileValidData` 免掉文件系统零填充（该卷不支持 VDL 语义 / 特权不可用 ⇒ 本会话回退纯 `SetLength`；
   扩展失败只关掉"扩容"能力、**不停用 L2**）。空闲栈按升序出槽，保证文件从头连续增长。
 - **准入**：单条 **M 环（FIFO-reinsertion）+ ghost**；只有"回源读到整块"一个入口——可用槽位在保留量之上（**激进期**）就一律落位，
-  不足之后（**保守期**）只收 ghost 命中的块；分界值 = `SsdConservativeThreshold`（默认 0.80，越界夹到 `[0.50, 0.99]`）。
+  不足之后（**保守期**）只收 ghost 命中的块；分界值 = `SsdConservativeThreshold`（安全模式默认 0.80，越界夹到 `[0.50, 0.99]`）。
   **L1 命中对 L2 完全静默**（两者必须正交：L1 管近期性，L2 管跨重启的长期保留）。
+- **顺序流采样（2026-12-03）**：连续 ≥64 块视为顺序流，之后按 `CachePolicy.StreamSampleEvery` 采样
+  （安全 1/8、极速 1/16）；只挡**新块**准入，已在 L2 的块仍刷新。保守线 / ghost 倍率同样由 policy 提供
+  （安全 = `config` 现值；极速 = 0.95 / 2.0，见 §2.7）。
 - **账本是否可信**由一条设备级判据决定：打开时该盘**原本就脱机**（⇒ 上次运行之后没人能写它）。
   盘原本联机、或上次未正常关服（身份戳不符）时**一律不采信**（唯一的"放行"是下面那条隐藏开关 + 用户明确选择）。
   **L2 可信判据（2026-11-21 重构，取代"按设备类型"口径）**：`PhysicalDiskInfo` 仍分可移动设备（`BusType` 为 USB/1394/SD/MMC 或 RMB）、
@@ -249,6 +258,36 @@
 - 高频成功痕迹默认不落盘（前缀表 `LogService.TracePrefixes`），失败 / 异常 / 探针行始终落盘；
   需要完整逐笔账本时把 `config.json` 的 `TraceFileLogging` 设为 `true` 并重启（启动时界面日志会报当前模式）。
 
+### 2.7 双模式（P0 读侧与模式 UI 已落地，2026-12-03）
+
+- **每块盘的持久化配置**：`DiskConfig.DiskModes`（`Models/DiskModeConfig.cs`）——
+  `DiskIdentity`（`型号|序列号`，与 L2 同口径）+ `Mode`（`safe` / `speed`）+ `JournalEnabled` + `DeferredWindowMs`。
+  **没有条目 = 安全模式**，程序不会为未配置的盘自动写条目；远程形态固定安全。
+- **解析点**：会话创建时 `Form1.BuildSessionConfig` 按身份查条目，生成 `DiskConfig.RuntimePolicy`（`CachePolicy`，不落盘）。
+  `TargetService` 在会话起点把策略传给 `CacheService` / `SsdCacheService` / `CachedPhysicalDisk`；
+  远程或直接构造 `TargetService`（例如重新联机）没有 `RuntimePolicy` 时回落安全模式。
+- **已生效的读侧（P0-PR2）**：
+  - L1 水位：安全模式取 `config` 现值，极速模式 `EvictionThreshold=0.85` / `StopCachingThreshold=0.95`；
+    `CacheService` 的水位节拍、按需淘汰、`CanCache` 与统计快照都读 policy。
+  - L2 保守线 / ghost：安全模式取 `config` 现值，极速模式 `0.95` / `2.0`；`SsdCacheService` 构造器只认 policy。
+  - **顺序流采样**：连续 ≥64 块视为顺序流，之后安全模式每 8 块收 1 块、极速模式每 16 块收 1 块；
+    只挡**新块**准入，已在 L2 的块仍刷新数据（防止源盘新值被旧副本盖住）。状态属于 target 工作线程，命令串行执行。
+  - **read-around**：仅极速模式；本次请求连续未命中 ≥32 块且已到请求末尾时，再多读 32 块，
+    **只填 L1**（`CacheService.SetBlockL1Only`），绝不写 L2；预读失败只落诊断日志，不影响本次读。
+- **模式 UI（2026-12-03 落地）**：菜单栏「模式」一级入口，点击直接打开模式管理；菜单栏另有「L2 管理」一级入口（在「校验 L2」左边）；设置页 L2 组里也有「模式管理」按钮。
+  窗口只写**极速**条目，安全 / 未配置不写；未接上的旧条目保留；掉电保护 / 写回窗口先保存（P3 后才生效）。
+  主界面状态栏显示「安全 N · 极速 M」，检查器详细页列出模式、读/写策略与掉电保护；L2 管理窗口改为可调大小，
+  底部有“选中行详情”，状态列随窗口宽度扩展，列太窄时可看全并复制。
+  **运行中「模式」菜单置灰**，改动下次启动生效（D4 的“立即重启全部会话”留到后续独立 PR）。
+- **仍未生效 / 未做**：写回（`WritePolicy.Deferred` 在 P3 之前**不得被任何代码读取**，当前仍是写透传）；
+  运行中切换模式的重启流程；设置页 L1/L2 调参仍未只读，极速模式会在 policy 层覆盖它们。
+- **阈值口径**：安全模式原样取 `config` 里的现有阈值，保证"安全模式 = 现状"；极速模式用设计 §3.2 的固定值。
+  `Mode` 非法回落 `safe`；`DeferredWindowMs` 夹到 `[500, 10000]`；`JournalEnabled` 只在"极速 + 本次启用 L2 + 用户勾选"时有效。
+- `SchemaVersion` **不升**（加法字段）。旧 exe 会忽略 `DiskModes`，但它保存配置时会丢掉这个字段。
+- **设置页仍可编辑** L2 保守线 / ghost / L1 水位：安全模式仍读取这些全局值；极速模式会被 policy 覆盖。
+  设置页只读化与运行中切换模式的自动重启一起留到后续 PR。
+- 设计见 [`docs/双模式设计_安全与极速.md`](docs/双模式设计_安全与极速.md)。
+
 ***
 
 ## 三、目录结构
@@ -277,7 +316,7 @@ d:\projects\FlyDisk\
 │   ├── FlyDisk.slnx / FlyDisk.csproj
 │   ├── app.manifest               # requireAdministrator（脱机 + 独占 PhysicalDrive 必需）
 │   ├── Program.cs                 # 入口 + 未处理异常兜底
-│   ├── Form1.cs / Settings.cs / Inspector.cs / RemoteForm.cs / PickerForm.cs / L2Manage.cs
+│   ├── Form1.cs / Settings.cs / Inspector.cs / RemoteForm.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
 │   ├── L2Verify.cs                # L2 校验/修复（Engine.L2Verifier + L2VerifyForm，单文件）
 │   ├── HelpDocument.cs / 帮助文档.html   # 帮助文档（单文件双语，嵌入 exe + 每次启动覆盖落盘）
 │   ├── UpdateService.cs           # 检查更新（只比 csproj 里的 <Version> 是否不同）

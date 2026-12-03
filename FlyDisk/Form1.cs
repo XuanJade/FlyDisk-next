@@ -93,6 +93,8 @@ namespace FlyDisk
         private readonly ToolStripMenuItem _reonlineMenuItem;
         private readonly ToolStripMenuItem _occupancyMenuItem;
         private readonly ToolStripMenuItem _remoteMenuItem;
+        private readonly ToolStripMenuItem _modeMenuItem;
+        private readonly ToolStripMenuItem _l2ManageMenuItem;
         private readonly ToolStripMenuItem _languageMenuItem;
         private readonly ToolStripMenuItem _zhLanguageMenuItem;
         private readonly ToolStripMenuItem _enLanguageMenuItem;
@@ -146,6 +148,17 @@ namespace FlyDisk
             设置ToolStripMenuItem.Click += 设置ToolStripMenuItem_Click;
             检查器ToolStripMenuItem.Click += 检查器ToolStripMenuItem_Click;
 
+            // 「模式」入口：每块盘的安全 / 极速设置。**一级菜单，点击直接打开**（不要二级菜单）。
+            // 运行中禁用（本轮口径：下次启动生效），与「设置」一样只在没有加速 / 没有启停操作时可用。
+            _modeMenuItem = new ToolStripMenuItem(Locale.T("menu.mode"));
+            _modeMenuItem.Click += 模式管理ToolStripMenuItem_Click;
+            menuStrip1.Items.Insert(1, _modeMenuItem);
+
+            // 「L2 管理」一级入口：放在「校验 L2」左边，减少一次“设置 → L2 管理”的点击。
+            _l2ManageMenuItem = new ToolStripMenuItem(Locale.T("menu.l2Manage"));
+            _l2ManageMenuItem.Click += L2管理ToolStripMenuItem_Click;
+            menuStrip1.Items.Add(_l2ManageMenuItem);
+
             // 「校验 L2」入口：校验/修复的整个功能都收在 L2Verify.cs 里，这里只挂一个菜单项
             // （与设置/检查器平级；运行时置灰——它要独占 L2 容器与源盘）
             _verifyL2MenuItem = new ToolStripMenuItem(Locale.T("menu.verifyL2"));
@@ -180,6 +193,9 @@ namespace FlyDisk
             _languageMenuItem.DropDownItems.Add(_zhLanguageMenuItem);
             _languageMenuItem.DropDownItems.Add(_enLanguageMenuItem);
             menuStrip1.Items.Add(_languageMenuItem);
+
+            // 顶栏按钮统一加大内边距（语言项此时也已加入）
+            StyleMenuItems();
 
             // 托盘：加速期间关闭主窗口**不退出**，只是把窗口缩到通知区（见 OnFormClosing）；
             // 真正退出的路径只有一条——**先点「停止加速」再关窗口**（那时 IsRunning 为假，走正常关闭），
@@ -234,6 +250,8 @@ namespace FlyDisk
         {
             设置ToolStripMenuItem.Text = Locale.T("menu.settings");
             检查器ToolStripMenuItem.Text = Locale.T("menu.inspector");
+            _modeMenuItem.Text = Locale.T("menu.mode");
+            _l2ManageMenuItem.Text = Locale.T("menu.l2Manage");
             _verifyL2MenuItem.Text = Locale.T("menu.verifyL2");
             _reonlineMenuItem.Text = Locale.T("menu.reonline");
             _remoteMenuItem.Text = Locale.T("menu.remote");
@@ -263,19 +281,33 @@ namespace FlyDisk
         ///
         /// **只有这两个控件用它**：这是 12px 点阵字体，比同字号的普通字体更难读，正文一律不用
         /// （Designer 里那两行 `new Font("Fusion Pixel …")` 已删，源头收到这里）。
-        /// 字号与字重沿用 Designer 原来的值（26.25pt 粗 / 12pt 常规），所以版式不变。
+        /// 主标题已移除，只有副标题用嵌入字体（12px 点阵，比同字号普通字体更难读，正文不用）。
         ///
-        /// **刻意不碰位置**：副标题的居中归 <see cref="SetSubtitle"/> 管（它在文案真正变化时居中），
-        /// 这里只换字体。
+        /// **刻意不碰位置**：副标题的居中归 <see cref="PlaceSubtitle"/> 管，这里只换字体。
         /// </summary>
         private void ApplyTitleFont()
         {
             FontFamily family = EmbeddedFont.Family;
-            labelTitle.Font = new Font(family, 26.25F, FontStyle.Bold, GraphicsUnit.Point, 254);
             labelSubtitle.Font = new Font(family, 12F, FontStyle.Regular, GraphicsUnit.Point, 254);
         }
 
         #region 菜单
+
+        /// <summary>顶栏按钮统一加大内边距；子菜单同样处理。字体在 Designer 里设成 10.5pt。</summary>
+        private void StyleMenuItems()
+        {
+            foreach (ToolStripItem item in menuStrip1.Items)
+            {
+                item.Padding = new Padding(8, 4, 8, 4);
+                if (item is ToolStripMenuItem menuItem)
+                {
+                    foreach (ToolStripItem child in menuItem.DropDownItems)
+                    {
+                        child.Padding = new Padding(8, 3, 8, 3);
+                    }
+                }
+            }
+        }
 
         private void 设置ToolStripMenuItem_Click(object? sender, EventArgs e)
         {
@@ -296,6 +328,14 @@ namespace FlyDisk
                     if (!ConfigService.Save(_config, out string saveError)) return saveError;
                     StateService.Save(_state, out _);
                     return null;
+                },
+                modes =>
+                {
+                    // 与 L2 管理同口径：模式管理自己的「确定」立即落盘，不随设置窗口取消回滚。
+                    _config.DiskModes = modes.Select(m => m.Clone()).ToList();
+                    if (!ConfigService.Save(_config, out string modeSaveError)) return modeSaveError;
+                    Log(Locale.T("mode.msg.saved"));
+                    return null;
                 }))
             {
                 if (settingsForm.ShowDialog() != DialogResult.OK) return;
@@ -308,6 +348,66 @@ namespace FlyDisk
             if (ConfigService.Save(_config, out string error))
             {
                 StateService.CaptureSnapshots(_config, _state);
+                StateService.Save(_state, out _);
+                Log(Locale.T("main.log.configSaved", ServiceConstants.ConfigFilePath));
+            }
+            else
+            {
+                Log(Locale.T("main.log.configSaveFailed", error));
+                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
+                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
+            }
+        }
+
+        /// <summary>
+        /// 「模式管理」：在副本上编辑每盘模式，确定后写回全局配置并落盘。
+        /// 运行中禁用（本轮口径：模式改动下次启动生效）；远程形态固定安全，也不提供。
+        /// </summary>
+        private void 模式管理ToolStripMenuItem_Click(object? sender, EventArgs e)
+        {
+            if (IsAnyTargetRunning || HasTargetWork || _peer != null)
+            {
+                Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"), Locale.T("mode.msg.stopFirst"));
+                return;
+            }
+
+            DiskConfig working = _config.Clone();
+            working.DiskModes = _config.DiskModes.Select(m => m.Clone()).ToList();
+
+            if (!ModeManage.Run(this, working)) return;
+
+            _config.DiskModes = working.DiskModes.Select(m => m.Clone()).ToList();
+            if (ConfigService.Save(_config, out string error))
+            {
+                Log(Locale.T("mode.msg.saved"));
+                RefreshStatus();
+            }
+            else
+            {
+                Log(Locale.T("main.log.configSaveFailed", error));
+                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
+                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
+            }
+        }
+
+        /// <summary>
+        /// 「L2 管理」一级入口：直接打开与设置里相同的窗口；确定后立即落盘。
+        /// 运行中禁用（L2 配置改动下次启动生效，运行中改容器/卷没有意义）。
+        /// </summary>
+        private void L2管理ToolStripMenuItem_Click(object? sender, EventArgs e)
+        {
+            if (IsAnyTargetRunning || HasTargetWork)
+            {
+                Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"),
+                    Locale.T("l2m.msg.stopFirst"));
+                return;
+            }
+
+            if (!L2Manage.Run(this, _config)) return;
+
+            StateService.CaptureSnapshots(_config, _state);
+            if (ConfigService.Save(_config, out string error))
+            {
                 StateService.Save(_state, out _);
                 Log(Locale.T("main.log.configSaved", ServiceConstants.ConfigFilePath));
             }
@@ -1530,6 +1630,8 @@ namespace FlyDisk
             // Log 自身会切回 UI 线程（InvokeRequired），且文案在 UI 侧现取（Locale.T），跟随当前语言。
             engine.OnInitiatorConnected += (initiator, endpoint) =>
                 Log(Locale.T("main.log.iscsiConnected", initiator, endpoint));
+            // 手动挂载模式下克隆盘检查发现问题时，由引擎抛已本地化的说明，这里写进主日志。
+            engine.OnCloneDiskIssue += message => Log(message);
 
             return new Session { Disk = disk, Config = config, Engine = engine };
         }
@@ -1890,6 +1992,32 @@ namespace FlyDisk
             config.RuntimeGeometry = disk != null
                 ? BlockGeometry.Clamped(disk.BytesPerSector, l2Sectors, disk.SizeBytes)
                 : null;
+
+            // 每块盘解析一次模式：无条目 / 远程 = 安全模式；非法 Mode 回落安全并落诊断日志。
+            // **P0-PR1 只解析与记录**：策略不交给引擎，数据面保持现状（PR2 才接入读侧，P3 才接入写回）。
+            DiskModeConfig? modeEntry = null;
+            string modeIdentity = string.Empty;
+            if (disk != null)
+            {
+                modeIdentity = PhysicalDiskHandle.DescribeIdentity(disk);
+                modeEntry = DiskModeConfig.Find(_config.DiskModes, modeIdentity);
+                if (modeEntry != null && !DiskModeConfig.TryParseMode(modeEntry.Mode, out _))
+                {
+                    LogService.DebugFile(
+                        $"双模式：磁盘 {disk.DiskNumber} 的 Mode=[{modeEntry.Mode}] 非法，按安全模式处理");
+                }
+            }
+
+            CachePolicy policy = CachePolicy.For(modeEntry, config);
+            config.RuntimePolicy = policy;
+            LogService.DebugFile(
+                disk != null
+                    ? $"双模式解析：磁盘 {disk.DiskNumber}（{disk.Model}）identity=[{modeIdentity}] " +
+                      $"条目={(modeEntry == null ? "无" : "有")} Mode={policy.Mode} Write={policy.Write} " +
+                      $"Journal={policy.JournalEnabled} Window={policy.DeferredWindowMs}ms " +
+                      $"L2={(config.EnableSsdCache ? "on" : "off")}"
+                    : $"双模式解析：远程会话固定安全模式 Mode={policy.Mode} " +
+                      $"Write={policy.Write} Journal={policy.JournalEnabled}");
             return config;
         }
 
@@ -2556,22 +2684,11 @@ namespace FlyDisk
             : Locale.T("stop.ledger.clean");
 
         /// <summary>
-        /// 副标题左边缘 = 标题的水平中线。
-        ///
-        /// **写成常量、不实时读 `ClientSize.Width / 2`**：主窗口是 `FixedSingle` + 不可最大化 ⇒ 宽度恒定；
-        /// 而最小化/恢复的**那一瞬** `ClientSize` 会短暂给出怪值，读到它就会把副标题甩到一边再弹回来
-        /// （实测到的跳动）。
-        /// 值 = Designer 的 `ClientSize.Width` 584 / 2 —— 改窗口宽度时这里和 Designer 一起改。
-        /// </summary>
-        private const int SubtitleLeft = 292;
-
-        /// <summary>
         /// 副标题三态（见 后续待办.md 第一节的主界面表与"副标题三态的依据"）：
         /// 本地加速维持现状；**配对后**（连接层已建立、还没启动加速）统一叫"远程加速器"、**不区分端**；
         /// 只有**真正开始服务**之后才按角色分成"远程服务端 / 远程客户端"。
         ///
-        /// **位置：左边缘固定贴在标题的水平中线上**（见 <see cref="SubtitleLeft"/>）——副标题**刻意偏右、
-        /// 不居中**，那个"——"由此正好从标题正中接出去。
+        /// 主标题已移除，副标题直接占满窗体宽度并居中；位置只在真的变化时才写。
         /// </summary>
         private void SetSubtitle(string text)
         {
@@ -2581,13 +2698,11 @@ namespace FlyDisk
             labelSubtitle.Text = text;
         }
 
-        /// <summary>
-        /// 把副标题摆到该在的位置。**只在真的不在那儿时才写**——位置是个常量，正常情况下这句永远不成立，
-        /// 于是每秒调它也不会碰控件一下（也就不会有"最小化恢复时位置跳一下"）。
-        /// </summary>
+        /// <summary>把副标题横向铺满并居中；只在真的变化时才碰控件，避免最小化恢复时跳动。</summary>
         private void PlaceSubtitle()
         {
-            if (labelSubtitle.Left != SubtitleLeft) labelSubtitle.Left = SubtitleLeft;
+            if (labelSubtitle.Left != 0) labelSubtitle.Left = 0;
+            if (labelSubtitle.Width != ClientSize.Width) labelSubtitle.Width = ClientSize.Width;
         }
 
         /// <summary>
@@ -2622,6 +2737,11 @@ namespace FlyDisk
 
             // 「远程」只在**本地加速运行中**置灰；远程形态下要能打开（查看状态、断开）
             _remoteMenuItem.Enabled = !HasTargetWork && !(anyRunning && _peer == null);
+
+            // 「模式」：运行中 / 启停中 / 远程形态都不可改（本轮口径：下次启动生效）
+            _modeMenuItem.Enabled = !anyRunning && !HasTargetWork && _peer == null && _remoteListener == null;
+            _l2ManageMenuItem.Enabled = !anyRunning && !HasTargetWork;
+            lblModeStatus.Text = BuildModeStatusText();
 
             if (HasTargetWork)
             {
@@ -2719,6 +2839,22 @@ namespace FlyDisk
         }
 
         #endregion
+
+        /// <summary>状态栏右侧：运行中按会话策略汇总“安全 N · 极速 M”；无会话 = 未加速。</summary>
+        private string BuildModeStatusText()
+        {
+            int safe = 0;
+            int speed = 0;
+            foreach (Session session in _sessions)
+            {
+                CacheMode mode = session.Config.RuntimePolicy?.Mode ?? CacheMode.Safe;
+                if (mode == CacheMode.Speed) speed++;
+                else safe++;
+            }
+
+            if (safe + speed == 0) return Locale.T("mode.status.none");
+            return Locale.T("mode.status.running", safe, speed);
+        }
 
         /// <summary>
         /// 目标起来后给用户一句话：自动登录开着就说盘已自动挂上（**登录失败已在引擎里按启动失败处理**，

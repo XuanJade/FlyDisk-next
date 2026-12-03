@@ -60,6 +60,7 @@ namespace FlyDisk
             groupBoxSsd = new GroupBox();
             lblL2Summary = new Label();
             btnL2Manage = new Button();
+            btnModeManage = new Button();
             lblMemEstimate = new Label();
             groupBoxDisk = new GroupBox();
             label2 = new Label();
@@ -202,6 +203,7 @@ namespace FlyDisk
             // groupBoxSsd
             groupBoxSsd.Controls.Add(lblL2Summary);
             groupBoxSsd.Controls.Add(btnL2Manage);
+            groupBoxSsd.Controls.Add(btnModeManage);
             groupBoxSsd.Location = new Point(20, 250);
             groupBoxSsd.Name = "groupBoxSsd";
             groupBoxSsd.Size = new Size(400, 110);
@@ -225,7 +227,17 @@ namespace FlyDisk
             btnL2Manage.Text = "L2 管理";
             btnL2Manage.UseVisualStyleBackColor = true;
             btnL2Manage.Click += btnL2Manage_Click;
-            // 
+            //
+            // btnModeManage
+            //
+            btnModeManage.Location = new Point(145, 72);
+            btnModeManage.Name = "btnModeManage";
+            btnModeManage.Size = new Size(120, 28);
+            btnModeManage.TabIndex = 2;
+            btnModeManage.Text = "模式管理";
+            btnModeManage.UseVisualStyleBackColor = true;
+            btnModeManage.Click += btnModeManage_Click;
+            //
             // lblMemEstimate
             lblMemEstimate.AutoSize = false;
             lblMemEstimate.ForeColor = SystemColors.GrayText;
@@ -539,6 +551,7 @@ namespace FlyDisk
         private GroupBox groupBoxSsd;
         private Label lblL2Summary;
         private Button btnL2Manage;
+        private Button btnModeManage;
         private Label lblMemEstimate;
         private GroupBox groupBoxDisk;
         private Label label2;
