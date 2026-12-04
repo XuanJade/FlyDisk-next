@@ -317,7 +317,9 @@ namespace FlyDisk.Engine
             if (!_config.EnableMemoryCache) return false;
             if (InternalTryGetBlock(blockIndex, buffer, offset)) return true;
 
-            if (_ssd == null || !_ssd.TryRead(blockIndex, buffer, offset)) return false;
+            // touch:false = 预热不更新 L2 的 freq/ghost/访问计数，也不写容器；
+            // 否则停服落账本时会把预热当成真实访问，违反“预热不写 L2”的验收口径。
+            if (_ssd == null || !_ssd.TryRead(blockIndex, buffer, offset, touch: false)) return false;
             if (CanCache()) InternalSetBlock(blockIndex, buffer, offset);   // 只填 L1
             return true;
         }

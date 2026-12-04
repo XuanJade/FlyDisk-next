@@ -1067,7 +1067,7 @@ namespace FlyDisk.Engine
         /// 读一个块到 <paramref name="buffer"/> 的 <paramref name="offset"/> 处（4KB）。
         /// 命中时给该块计数 +1（M 的"第二次机会"计数：只加计数、不搬运队列元素）。
         /// </summary>
-        public bool TryRead(long blockIndex, byte[] buffer, int offset)
+        public bool TryRead(long blockIndex, byte[] buffer, int offset, bool touch = true)
         {
             if (!TryFindInL2(blockIndex, out int slot))
             {
@@ -1085,8 +1085,11 @@ namespace FlyDisk.Engine
                 Interlocked.Increment(ref _missBlocks);
                 return false;   // L2 是旁路：读取失败让调用方回源
             }
-            NoteAccessSlot(slot);
-            Interlocked.Increment(ref _hitBlocks);
+            if (touch)
+            {
+                NoteAccessSlot(slot);
+                Interlocked.Increment(ref _hitBlocks);
+            }
             return true;
         }
 

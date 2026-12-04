@@ -1151,9 +1151,15 @@ namespace FlyDisk.Engine
         private void StartPreheat()
         {
             CachePolicy? policy = _config.RuntimePolicy;
-            if (_disk == null || _preheatBlocks.Length == 0 || policy == null || !policy.PreheatEnabled) return;
+            if (_disk == null || _preheatBlocks.Length == 0 || policy == null || !policy.PreheatEnabled)
+            {
+                LogService.DebugFile($"预热：未启动（候选 {_preheatBlocks.Length} 块，策略={(policy?.PreheatEnabled == true ? "开" : "关")}）");
+                return;
+            }
 
             StopPreheat();
+            LogService.DebugFile($"预热：开始，候选 {_preheatBlocks.Length} 块，延迟 {policy.PreheatDelaySeconds} 秒，" +
+                                 $"限速 {policy.PreheatRateMBps} MB/s，只读 L2");
             var cts = new CancellationTokenSource();
             _preheatCts = cts;
             Interlocked.Exchange(ref _preheatDone, 0);
@@ -1237,12 +1243,13 @@ namespace FlyDisk.Engine
 
                 if (!ct.IsCancellationRequested)
                 {
+                    LogService.DebugFile($"预热：完成 {total} 块（只写 L1，未回源、未写 L2）");
                     NotifyPreheat(Locale.T("engine.preheat.done", total));
                 }
             }
             catch (OperationCanceledException)
             {
-                // StopPreheat / 停止加速：不写日志，调用方按需提示
+                LogService.DebugFile("预热：已取消");
             }
             catch (Exception ex)
             {
