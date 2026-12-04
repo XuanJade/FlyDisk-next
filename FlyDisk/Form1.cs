@@ -2774,7 +2774,9 @@ namespace FlyDisk
             OccupancyScanResult? scan = null;
             try
             {
-                scan = await Task.Run(() => VolumeOccupancy.Scan(cloneDisk, null, cts.Token), cts.Token);
+                // includeSelf=true：如果是本程序自己的句柄，也要在诊断里现形；UI 展示时再过滤掉。
+                scan = await Task.Run(() => VolumeOccupancy.Scan(cloneDisk, null, cts.Token, includeSelf: true),
+                    cts.Token);
             }
             catch (OperationCanceledException)
             {
@@ -2795,23 +2797,34 @@ namespace FlyDisk
                 return Locale.T("stop.fail.deviceBusyNoHolder");
             }
 
+            int selfPid = Environment.ProcessId;
             var display = new List<string>();
-            foreach (OccupantInfo occupant in scan.Processes)
-            {
-                string pid = occupant.Pids.Count > 0 ? occupant.Pids[0].ToString() : "?";
-                display.Add($"{occupant.Name}（PID {pid}）");
-                if (display.Count == 3) break;
-            }
-
             var logParts = new List<string>();
             foreach (OccupantInfo occupant in scan.Processes)
             {
+                bool isSelf = occupant.Pids.Contains(selfPid);
+                string paths = string.Join("；", occupant.Paths.Keys.Take(3));
+                string suffix = paths.Length == 0 ? string.Empty : $"：{paths}";
                 logParts.Add($"{occupant.Name}（PID {string.Join("/", occupant.Pids)}，" +
-                             $"{occupant.HandleCount} 句柄）");
-            }
-            LogService.DebugFile($"停止占用诊断：磁盘 {cloneDisk} 上 {scan.Processes.Count} 个进程：" +
-                                 string.Join("、", logParts));
+                             $"{occupant.HandleCount} 句柄{suffix}）" + (isSelf ? "（本程序）" : string.Empty));
 
+                if (isSelf) continue;
+                string pid = occupant.Pids.Count > 0 ? occupant.Pids[0].ToString() : "?";
+                if (display.Count < 3) display.Add($"{occupant.Name}（PID {pid}）");
+            }
+
+            // 把扫描口径也落盘：不可读进程/句柄说明“没扫到”可能只是权限不够，不是真的没人占用。
+            LogService.DebugFile($"停止占用诊断：磁盘 {cloneDisk} 扫描 {scan.ScannedProcesses} 个进程，" +
+                                 $"不可读进程 {scan.UnreadableProcesses}，不可读句柄 {scan.UnreadableHandles}" +
+                                 (scan.Cancelled ? "（已取消）" : string.Empty) +
+                                 $"，占用者 {scan.Processes.Count} 个：{string.Join("、", logParts)}");
+
+            if (display.Count == 0)
+            {
+                return scan.Processes.Count == 0
+                    ? Locale.T("stop.fail.deviceBusyNoHolder")
+                    : Locale.T("stop.fail.deviceBusySelfOnly");
+            }
             return Locale.T("stop.fail.deviceBusyHolders", string.Join("、", display));
         }
 

@@ -36,8 +36,12 @@ namespace FlyDisk.Engine
     {
         private const uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000;
 
-        /// <summary>一次扫描的完整入口。取消粒度：每 256 个句柄 / 每个进程。</summary>
-        public static OccupancyScanResult Scan(int diskNumber, Action<int, int>? onProgress, CancellationToken ct)
+        /// <summary>
+        /// 一次扫描的完整入口。取消粒度：每 256 个句柄 / 每个进程。
+        /// <paramref name="includeSelf"/> = true 时连本进程的句柄一起算（停止失败诊断用）。
+        /// </summary>
+        public static OccupancyScanResult Scan(int diskNumber, Action<int, int>? onProgress, CancellationToken ct,
+            bool includeSelf = false)
         {
             List<VolumePrefix> volumes = GetVolumePrefixes(diskNumber, out string? locateError, out string trace);
             if (volumes.Count == 0)
@@ -53,7 +57,7 @@ namespace FlyDisk.Engine
                 };
             }
 
-            var prefixes = new List<string>(volumes.Count);
+            var prefixes = new List<string>(volumes.Count + 1);
             var displayRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (VolumePrefix volume in volumes)
             {
@@ -61,7 +65,14 @@ namespace FlyDisk.Engine
                 displayRoots[volume.DevicePrefix] = volume.DisplayRoot;
             }
 
-            return HandleInfoRetriever.FindOccupants(prefixes, displayRoots, onProgress, ct);
+            // 裸盘句柄：\\.\PhysicalDriveN 在对象管理器里的名字是 \Device\HarddiskN\DRN。
+            // 任务管理器性能页、磁盘检测/备份工具常常直接开它；它不挂在任何卷前缀下，
+            // 只按卷前缀扫就会漏掉（2026-12-04 任务管理器实测）。
+            string rawDiskPrefix = @"\Device\Harddisk" + diskNumber + @"\";
+            prefixes.Add(rawDiskPrefix);
+            displayRoots[rawDiskPrefix] = @"\\.\PhysicalDrive" + diskNumber + @"\";
+
+            return HandleInfoRetriever.FindOccupants(prefixes, displayRoots, onProgress, ct, includeSelf);
         }
 
         /// <summary>一个卷：句柄里出现的前缀 + 给人看的根路径</summary>

@@ -809,7 +809,8 @@
 
 <h3>停止加速失败，说“盘可能仍被程序占用”（0xEFFF0040）？</h3>
 <p>这是 Windows 的保护：还有程序打开着这块盘上的文件时，系统拒绝把 iSCSI 设备从设备栈移除。弹窗正文会列出扫描到的占用进程（名称 + PID），完整清单在 <code>debug-security.log</code> 的“停止占用诊断”行。</p>
-<p>请关闭这些程序（游戏、启动器、资源管理器窗口、杀毒 / 索引服务等）后再点「停止加速」；如果确实关不掉，可选「强制停止」——它会立即断开连接，正在使用这块盘的程序可能报错，但缓存账本仍会正常落盘。</p>
+<p>请关闭这些程序后再点「停止加速」。常见占用者：游戏 / 启动器、资源管理器窗口、杀毒 / 索引服务、<strong>网盘同步（如夸克网盘，它会直接打开卷）</strong>、<strong>任务管理器（“性能”页会占用物理盘）</strong>、磁盘检测工具。它们有时持有的是“裸卷 / 裸盘”句柄，不一定有打开的文件，所以扫描结果里会显示成 <code>\\.\PhysicalDriveN</code> 或卷设备名。</p>
+<p>如果确实关不掉，可选「强制停止」——它会立即断开连接，正在使用这块盘的程序可能报错，但缓存账本仍会正常落盘。</p>
 
 <h3>提示自动 iSCSI 登录失败（或你已关闭自动登录）？</h3>
 <p>先到「设置」关闭「启用自动 iSCSI 登录」并重新启动加速；启动成功后，到「开始菜单 → Windows 管理工具 → iSCSI 发起程序」手动连接目标（错误提示里会给出目标 IQN 与端点）。首次使用 iSCSI 发起程序的方法如下：</p>
@@ -1277,7 +1278,8 @@
 
 <h3>Stop Acceleration fails, saying the disk may still be in use (0xEFFF0040)?</h3>
 <p>This is Windows protecting the filesystem: while any program still has files open on the disk, Windows refuses to remove the iSCSI device from the device stack. The dialog lists the processes found (name + PID); the full list is in the "停止占用诊断" lines of <code>debug-security.log</code>.</p>
-<p>Close those programs (game, launcher, Explorer windows, antivirus / indexing services) and click "Stop Acceleration" again. If they cannot be closed, choose "Force Stop": it disconnects immediately and the programs using the disk may report errors, but the cache ledger is still committed cleanly.</p>
+<p>Close those programs and click "Stop Acceleration" again. Common holders: games / launchers, Explorer windows, antivirus / indexing services, <strong>cloud-sync clients (e.g. Quark Cloud Drive opens the volume directly)</strong>, <strong>Task Manager (its Performance tab holds the physical disk)</strong>, and disk diagnostic tools. They may hold a bare volume / bare disk handle rather than an open file, so the scan may show <code>\\.\PhysicalDriveN</code> or a volume device name.</p>
+<p>If they cannot be closed, choose "Force Stop": it disconnects immediately and the programs using the disk may report errors, but the cache ledger is still committed cleanly.</p>
 
 <h3>It says automatic iSCSI login failed (or you turned auto-login off)?</h3>
 <p>First turn off "Log in to iSCSI automatically" in Settings and start acceleration again. Once startup succeeds, go to "Start menu → Windows Administrative Tools → iSCSI Initiator" and connect to the target manually (the error message includes the target IQN and endpoint). For first-time use of the iSCSI Initiator, the steps are:</p>

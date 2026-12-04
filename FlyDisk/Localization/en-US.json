@@ -199,6 +199,7 @@
   "stop.fail.deviceBusyDetail": "Programs still have files open on this disk (Windows returned 0xEFFF0040: device busy), so it refuses to remove the device safely. Close them and try again, or choose Force Stop to disconnect immediately.",
   "stop.fail.deviceBusyHolders": "Currently in use by: {0}",
   "stop.fail.deviceBusyNoHolder": "Currently in use by: no program with open files was found (possibly a disk-level holder).",
+  "stop.fail.deviceBusySelfOnly": "Currently in use by: only FlyDisk itself holds a disk handle (please send debug-security.log to the developer).",
   "stop.fail.inflightDetail": "One read/write is still in progress.",
   "stop.force.logHint": "If it does not respond for a long time, you can close this program from Task Manager; data safety is not affected.",
   "stop.force.failed": "Please close the programs using this disk and try again.",

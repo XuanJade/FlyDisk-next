@@ -199,6 +199,7 @@
   "stop.fail.deviceBusyDetail": "这块盘上还有程序打开着文件（Windows 返回 0xEFFF0040：设备正在使用），系统拒绝安全移除它。请关闭这些程序后重试，或选择「强制停止」立即断开。",
   "stop.fail.deviceBusyHolders": "当前占用：{0}",
   "stop.fail.deviceBusyNoHolder": "当前占用：未发现打开文件的程序（可能是磁盘级占用）。",
+  "stop.fail.deviceBusySelfOnly": "当前占用：仅本程序持有磁盘句柄（请把 debug-security.log 发给开发者）。",
   "stop.fail.inflightDetail": "还有一条读写没有结束。",
   "stop.force.logHint": "若长时间无响应，可直接通过任务管理器关闭本程序，不会影响数据安全。",
   "stop.force.failed": "请关闭正在使用这块盘的程序后重试。",
