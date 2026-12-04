@@ -304,9 +304,9 @@ namespace FlyDisk.Engine
         /// <summary>L2 统计快照（未启用时为 null）</summary>
         public SsdCacheService? SsdCache => _ssd;
 
-        /// <summary>预热候选：L2 中 freq≥2 的块（构造完成后、target 接受命令前调用）。</summary>
-        public long[] CollectPreheatCandidates()
-            => _ssd?.CollectPreheatCandidates() ?? Array.Empty<long>();
+        /// <summary>预热候选：L2 中访问频次 ≥ minFreq 的块（构造完成后、target 接受命令前调用）。</summary>
+        public long[] CollectPreheatCandidates(int minFreq = 2)
+            => _ssd?.CollectPreheatCandidates(minFreq) ?? Array.Empty<long>();
 
         /// <summary>
         /// 预热一块：L1 命中直接返回；否则只查 L2，命中后仅晋升 L1（**不写 L2、不回源**）。

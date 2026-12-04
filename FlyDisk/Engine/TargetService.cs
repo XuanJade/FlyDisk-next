@@ -371,7 +371,24 @@ namespace FlyDisk.Engine
             _cache = new CacheService(_config, info, geometry, policy);
             _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy);
             // 候选必须在 target 接受命令之前收集：SsdCacheService 直接读槽数组，不是线程安全的。
-            _preheatBlocks = policy.PreheatEnabled ? _cache.CollectPreheatCandidates() : Array.Empty<long>();
+            _preheatBlocks = policy.PreheatEnabled ? _cache.CollectPreheatCandidates(2) : Array.Empty<long>();
+            if (policy.PreheatEnabled && _preheatBlocks.Length == 0)
+            {
+                // 新 L2 常见“第一遍顺序写满、还没有第二次命中”，freq≥2 会是 0；此时退化为
+                // 全部已填充的 L2 块（freq≥0），否则 W5 在最需要的首次加速场景永远不启动。
+                _preheatBlocks = _cache.CollectPreheatCandidates(0);
+                if (_preheatBlocks.Length > 0)
+                {
+                    LogService.DebugFile($"预热：没有 freq≥2 的候选，退化为全部 L2 块（{_preheatBlocks.Length} 块）");
+                }
+            }
+            // 只预热 L1 能装下的量级；按 LBA 取前 1M 块（4K 块约 4 GB），避免 8M 块拖太久。
+            const int MaxPreheatBlocks = 1 << 20;
+            if (_preheatBlocks.Length > MaxPreheatBlocks)
+            {
+                Array.Resize(ref _preheatBlocks, MaxPreheatBlocks);
+                LogService.DebugFile($"预热：候选超过 {MaxPreheatBlocks} 块，按 LBA 截断");
+            }
 
             var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
             target.OnStandardInquiry += Target_OnStandardInquiry;

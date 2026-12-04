@@ -1011,7 +1011,7 @@ namespace FlyDisk.Engine
         public long[] CollectPreheatCandidates(int minFreq = 2)
         {
             if (_slotBlockIndex == null || _slotBlockIndex.Length == 0) return Array.Empty<long>();
-            int need = Math.Clamp(minFreq, 1, MAX_FREQ);
+            int need = Math.Clamp(minFreq, 0, MAX_FREQ);
             var blocks = new List<long>();
             for (int slot = 0; slot < _slotCount; slot++)
             {

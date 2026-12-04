@@ -224,7 +224,8 @@
   目录统一为 `<卷根>\FlyDisk.Cache\<设备身份散列>\`，`SsdCacheService.DescribeAllL2Caches` 只扫
   `FlyDisk.Cache` 下的**一级子目录**（旧布局不再扫描）。
 - **启动预热（W5，2026-12-04 落地）**：仅**极速模式**、默认开启（设置页独立开关；安全模式始终不预热）。
-  启动后延迟 **10 秒**，从 L2 索引取 **freq≥2** 的块，按 LBA 排序，以约 **100 MB/s** 读回 L1；
+  启动后延迟 **10 秒**，优先从 L2 索引取 **freq≥2** 的块；若一个都没有（第一遍刚写满 L2、还没有第二次命中），
+  退化为**全部已填充的 L2 块**（freq≥0），最多取前 **1M 块**（按 LBA），以约 **100 MB/s** 读回 L1；
   **只读 L2，未命中不回源、绝不写 L2**，只走 `CacheService.TryPreheatBlock` → `InternalSetBlock`（L1）。
   候选在 target 接受命令前收集；预热线程与 SCSI 读写共用 `CachedPhysicalDisk._ioLock`；停止加速/写冻结会取消并等待预热退出。
   状态栏显示“预热 x%”，主日志记录开始/每 10%/完成/取消；配置项 `EnablePreheat`、`PreheatDelaySeconds`、`PreheatRateMBps`、
