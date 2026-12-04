@@ -67,6 +67,9 @@ namespace FlyDisk
                     // 闸已拿下：此刻没人在用，可以安全删
                     if (File.Exists(cache.ContainerPath)) File.Delete(cache.ContainerPath);
                     if (File.Exists(cache.IndexPath)) File.Delete(cache.IndexPath);
+                    // W6-3：写回日志也属于这份缓存；留着它会在下次启动把旧写重放到源盘。
+                    string journal = Path.Combine(cache.Directory, WriteBackJournal.FileName);
+                    if (File.Exists(journal)) File.Delete(journal);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

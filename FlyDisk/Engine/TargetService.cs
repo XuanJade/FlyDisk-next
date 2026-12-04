@@ -129,6 +129,9 @@ namespace FlyDisk.Engine
         private readonly object _lifecycleLock = new();
         private int _cleanupPending;
 
+        /// <summary>写回日志在启动时可能已经改了源盘（重放中途失败）；停止时必须按脏账本落盘。</summary>
+        private bool _journalReplayFailed;
+
         /// <summary>
         /// 关闭命令入口后，判定"是否还有在途命令"的等待上限（毫秒）。
         ///
@@ -255,6 +258,34 @@ namespace FlyDisk.Engine
             }
         }
 
+        /// <summary>
+        /// W6-3：掉电保护开启时，日志放在该盘 L2 缓存目录（<卷根>\FlyDisk.Cache\<身份散列>\wb.journal）。
+        /// 没有 L2 卷就**不静默降级**：直接拒绝启动，让用户去「L2 管理」配置或取消掉电保护。
+        /// </summary>
+        private string? ResolveJournalPath(BlockSourceInfo info, CachePolicy policy)
+        {
+            if (!policy.JournalEnabled) return null;
+
+            L2DiskConfig? entry = L2DiskConfig.Find(_config.L2Disks, _diskIdentity ?? string.Empty);
+            if (entry == null || string.IsNullOrWhiteSpace(entry.CacheVolume))
+            {
+                throw new IOException(Locale.T("engine.journal.noVolume"));
+            }
+
+            long identity = entry.OwnerHash != 0 ? entry.OwnerHash : SsdCacheService.ComputeIdentity(info);
+            string directory = SsdCacheService.GetDiskCacheDirectory(entry.CacheVolume, identity);
+            try
+            {
+                Directory.CreateDirectory(directory);
+            }
+            catch (Exception ex)
+            {
+                throw new IOException(Locale.T("engine.journal.dirFailed", directory, ex.Message), ex);
+            }
+
+            return Path.Combine(directory, WriteBackJournal.FileName);
+        }
+
         /// <summary>还在"停服收尾"里就不许启动（见 <see cref="IsStopping"/>）</summary>
         private EngineResult EnsureCleanupComplete()
         {
@@ -368,6 +399,7 @@ namespace FlyDisk.Engine
         {
             _source = source;
             _sourceInfo = info;
+            _journalReplayFailed = false;
 
             BlockGeometry geometry = _geometry ?? BlockGeometry.Minimal(info.BytesPerSector, info.SizeBytes);
             _geometry = geometry;
@@ -376,7 +408,17 @@ namespace FlyDisk.Engine
             // 远程 / 直接构造 TargetService 的路径没有 RuntimePolicy 时回落到安全模式。
             CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
             _cache = new CacheService(_config, info, geometry, policy);
-            _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy);
+            string? journalPath = ResolveJournalPath(info, policy);
+            try
+            {
+                _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy, journalPath);
+            }
+            catch
+            {
+                // 日志重放可能已经写了一部分源盘（源写失败 / 缓存作废失败）：停止时按脏账本。
+                if (journalPath != null) _journalReplayFailed = true;
+                throw;
+            }
             // 候选必须在 target 接受命令之前收集：SsdCacheService 直接读槽数组，不是线程安全的。
             _preheatBlocks = policy.PreheatEnabled ? _cache.CollectPreheatCandidates(2) : Array.Empty<long>();
             if (policy.PreheatEnabled && _preheatBlocks.Length == 0)
@@ -742,8 +784,9 @@ namespace FlyDisk.Engine
             //    必须按脏账本落盘，下次启动强制校验；绝不能把“源盘可能已被别人写过”的缓存标成干净。
             bool idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
             bool sourceFaulted = disk?.WritesBlocked == true;
+            bool journalReplayed = disk?.JournalReplayed == true || _journalReplayFailed;
             LedgerCommit commit = cache == null ? LedgerCommit.None
-                : (!idle || sourceFaulted) ? LedgerCommit.Dirty
+                : (!idle || sourceFaulted || journalReplayed) ? LedgerCommit.Dirty
                 : LedgerCommit.Clean;
             LastLedgerCommit = commit;
 
@@ -758,7 +801,9 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile(sourceFaulted
                     ? "停止：双写守卫已冻结写路径，本次账本标记为脏（下次启动要求校验）"
-                    : "停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
+                    : journalReplayed
+                        ? "停止：本次启动重放过写回日志，账本标记为脏（下次启动要求校验）"
+                        : "停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
             }
 
             // ④a 提交账本：脏路径只写 index.bin，不碰容器

@@ -85,6 +85,19 @@ namespace FlyDisk.Engine
             Interlocked.Increment(ref _count);
         }
 
+        /// <summary>用一份新的整块数据替换已有脏块（同块号、同块大小）；不存在则直接加入。</summary>
+        public void Replace(long blockIndex, byte[] data)
+        {
+            if (data.Length != _blockSize) throw new ArgumentException("块大小不一致", nameof(data));
+            if (!_blocks.TryGetValue(blockIndex, out byte[]? old))
+            {
+                Add(blockIndex, data);
+                return;
+            }
+            if (ReferenceEquals(old, data)) return;
+            _blocks[blockIndex] = data;
+        }
+
         /// <summary>按块号升序取最多 <paramref name="maxBlocks"/> 块（引用，不复制）。</summary>
         public List<KeyValuePair<long, byte[]>> Take(int maxBlocks)
         {

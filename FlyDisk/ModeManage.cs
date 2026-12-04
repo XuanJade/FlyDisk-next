@@ -34,7 +34,7 @@ namespace FlyDisk
     /// 未配置的盘默认安全模式；编辑在副本上完成，窗口返回 OK 后才写回调用方的 DiskConfig。
     ///
     /// **当前仍是写透传**：极速模式只启用读侧（L2 激进准入 + 顺序流采样 + read-around），
-    /// 写回窗口 / 掉电保护只是 P3 的预配置，窗口顶部有明确提示。
+    /// 写回窗口（W6-2）与掉电保护（W6-3）均已生效，窗口顶部有明确提示。
     /// </summary>
     internal static class ModeManage
     {

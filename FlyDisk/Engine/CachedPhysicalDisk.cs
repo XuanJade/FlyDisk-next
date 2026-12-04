@@ -97,13 +97,17 @@ namespace FlyDisk.Engine
         private readonly ManualResetEventSlim? _flushSignal;
         private readonly Thread? _flusher;
         private volatile bool _flushStop;
+        private readonly WriteBackJournal? _journal;
+        private readonly bool _journalReplayed;
+        private volatile bool _journalFaulted;
         private long _writeBackFlushes;
         private long _writeBackReads;
 
         /// <summary>单次落盘批量的上限（4 MiB）：连续块合并成一次源写，同时避免长时间占着 IO 锁。</summary>
         private const int MaxFlushBatchBytes = 4 * 1024 * 1024;
 
-        public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize, CachePolicy policy)
+        public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize, CachePolicy policy,
+            string? journalPath = null)
         {
             if (blockSize <= 0) throw new ArgumentOutOfRangeException(nameof(blockSize));
 
@@ -125,6 +129,30 @@ namespace FlyDisk.Engine
                 _writeBackWindowMs = Math.Clamp(policy.DeferredWindowMs,
                     CachePolicy.MinDeferredWindowMs, CachePolicy.MaxDeferredWindowMs);
                 _flushSignal = new ManualResetEventSlim(false);
+
+                // W6-3：有日志路径就先重放上次崩溃留下的写，再让 target 开始服务。
+                // 重放写源盘并作废对应 L1/L2 副本；本会话停止时强制脏账本（下次启动要求校验）。
+                if (!string.IsNullOrEmpty(journalPath))
+                {
+                    WriteBackJournal journal = new WriteBackJournal(journalPath, blockSize, raw.SizeBytes);
+                    int replayed;
+                    try
+                    {
+                        replayed = journal.Replay(raw,
+                            (firstBlock, blockCount) => cache.InvalidateRange(firstBlock, blockCount));
+                    }
+                    catch
+                    {
+                        journal.Dispose();
+                        throw;
+                    }
+
+                    _journal = journal;
+                    _journalReplayed = replayed > 0;
+                    LogService.DebugFile($"掉电保护：已启用（{journal.FilePath}）" +
+                        (_journalReplayed ? $"，已重放 {replayed} 块" : ""));
+                }
+
                 _flusher = new Thread(FlushLoop)
                 {
                     IsBackground = true,
@@ -132,7 +160,8 @@ namespace FlyDisk.Engine
                 };
                 _flusher.Start();
                 LogService.DebugFile($"写回：已启用（窗口 {_writeBackWindowMs} ms，脏上限 " +
-                                     $"{_writeBack.MaxBytes / 1024 / 1024} MiB）");
+                                     $"{_writeBack.MaxBytes / 1024 / 1024} MiB，" +
+                                     $"掉电保护 {(_journal != null ? "开" : "关")}）");
             }
         }
 
@@ -269,6 +298,8 @@ namespace FlyDisk.Engine
             {
                 int dropped = buffer.Count;
                 buffer.Clear();
+                _journal?.Reset();
+                _journal?.Dispose();
                 LogService.DebugFile($"写回 drain：双写守卫已冻结写路径，放弃 {dropped} 块未落盘数据（避免双写）");
                 return;
             }
@@ -287,6 +318,8 @@ namespace FlyDisk.Engine
                     {
                         int dropped = buffer.Count;
                         buffer.Clear();
+                        _journal?.Reset();
+                        _journal?.Dispose();
                         LogService.DebugFile($"写回 drain：写路径被冻结，放弃 {dropped} 块未落盘数据（避免双写）");
                         return;
                     }
@@ -296,6 +329,9 @@ namespace FlyDisk.Engine
                     Thread.Sleep(1000);
                 }
             }
+
+            _journal?.Reset();
+            _journal?.Dispose();
         }
 
         /// <summary>后台写回线程：每 <see cref="_writeBackWindowMs"/> 刷一批；失败保留脏块，稍后重试。</summary>
@@ -453,6 +489,9 @@ namespace FlyDisk.Engine
                 Interlocked.Increment(ref _writeBackFlushes);
                 index += runBlocks;
             }
+
+            // 全部脏块都已落盘：日志只用于崩溃恢复，可以截断。源写失败会提前抛出，不会走到这里。
+            if (_journal != null && _writeBack!.Count == 0) _journal.Reset();
         }
 
         /// <summary>拼整块用：L1 有就用 L1，否则从源读一整块（盘尾残块补零）。</summary>
@@ -469,6 +508,12 @@ namespace FlyDisk.Engine
 
         /// <summary>本次会话是否启用了 RAM 写回。</summary>
         public bool WriteBackEnabled => _writeBack != null;
+
+        /// <summary>本次会话是否启用了写回日志（掉电保护）。</summary>
+        public bool JournalEnabled => _journal != null;
+
+        /// <summary>启动时是否从写回日志重放过数据（重放过 ⇒ 停止时强制脏账本）。</summary>
+        public bool JournalReplayed => _journalReplayed;
 
         /// <summary>尚未落盘的脏块数（UI 快照用；与写回线程并发读安全）。</summary>
         public int PendingWriteBlocks => _writeBack?.Count ?? 0;
@@ -736,6 +781,11 @@ namespace FlyDisk.Engine
         private void WriteBackLocked(long offset, byte[] data, long firstBlock, long lastBlock)
         {
             WriteBackBuffer buffer = _writeBack!;
+            if (_journal != null && _journalFaulted)
+            {
+                // 日志写失败后不能继续确认写：那等于把已确认的数据只留在 RAM 里。
+                throw new IOException(Locale.T("engine.journal.faulted"));
+            }
 
             // 先数新块并预留容量：源写失败必须在**修改缓冲之前**抛出。
             // 否则宿主看到“写失败”，块却留在 RAM 里稍后落盘，等于失败的写部分生效。
@@ -775,14 +825,51 @@ namespace FlyDisk.Engine
                 }
             }
 
-            // 阶段 2：纯内存拷贝 + 入表，不分配、不读盘，不会半途失败。
-            foreach ((long blockIndex, byte[] block, bool isNew) in prepared)
+            // 日志容量：写前日志超过软上限时先刷源盘并截断；这一步失败就判写失败（尚未改缓冲）。
+            if (_journal != null &&
+                _journal.Length + (long)prepared.Count * BlockSize + 24 > WriteBackJournal.MaxJournalBytes)
+            {
+                FlushAllLocked();
+            }
+
+            // 阶段 2：先为每块生成**最终整块数据**（不改动共享的旧缓冲），再写日志，最后才入表。
+            // 这样日志失败时 RAM 一点没变，SCSI 写可以干净地判失败。
+            var finals = new List<(long BlockIndex, byte[] Data)>(prepared.Count);
+            foreach ((long blockIndex, byte[] oldData, bool _) in prepared)
             {
                 long blockStart = blockIndex * BlockSize;
                 long copyStart = Math.Max(blockStart, offset);
-                int count = (int)(Math.Min(blockStart + BlockSize, offset + data.Length) - copyStart);
-                if (isNew) buffer.Add(blockIndex, block);
-                Buffer.BlockCopy(data, (int)(copyStart - offset), block, (int)(copyStart - blockStart), count);
+                long copyEnd = Math.Min(blockStart + BlockSize, offset + data.Length);
+                int count = (int)(copyEnd - copyStart);
+                bool fullOverwrite = copyStart == blockStart && count == BlockSize;
+                byte[] final = new byte[BlockSize];
+                if (!fullOverwrite) Buffer.BlockCopy(oldData, 0, final, 0, BlockSize);
+                Buffer.BlockCopy(data, (int)(copyStart - offset), final,
+                    (int)(copyStart - blockStart), count);
+                finals.Add((blockIndex, final));
+            }
+
+            if (_journal != null)
+            {
+                try
+                {
+                    _journal.Append(finals);
+                }
+                catch
+                {
+                    // 半条记录留在日志尾会挡住后续追加；这次写没有确认，清掉重来。
+                    // 清不掉就停止接收新写：继续写只会让“已确认”的数据失去日志保护。
+                    _journalFaulted = true;
+                    _journal.Reset();
+                    throw;
+                }
+            }
+
+            // 阶段 3：纯内存入表 / 替换，不分配、不读盘，不会半途失败。
+            foreach ((long blockIndex, byte[] final) in finals)
+            {
+                if (buffer.Contains(blockIndex)) buffer.Replace(blockIndex, final);
+                else buffer.Add(blockIndex, final);
             }
         }
 

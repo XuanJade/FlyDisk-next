@@ -2069,7 +2069,7 @@ namespace FlyDisk
                 : null;
 
             // 每块盘解析一次模式：无条目 / 远程 = 安全模式；非法 Mode 回落安全并落诊断日志。
-            // **P0-PR1 只解析与记录**：策略不交给引擎，数据面保持现状（PR2 才接入读侧，P3 才接入写回）。
+            // 策略解析后交给引擎：PR2 接入读侧，W6-2/W6-3 接入写回与掉电保护。
             DiskModeConfig? modeEntry = null;
             string modeIdentity = string.Empty;
             if (disk != null)

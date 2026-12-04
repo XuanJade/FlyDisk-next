@@ -38,7 +38,7 @@ namespace FlyDisk.Models
         /// <summary>写命令确认前已下发给源盘（现状）。</summary>
         WriteThrough = 0,
 
-        /// <summary>写命令先进入内存或 SSD 日志，再由后台合并落盘（P3 才实现）。</summary>
+        /// <summary>写命令先进入内存或 SSD 日志，再由后台合并落盘（W6-2/W6-3 已实现）。</summary>
         Deferred = 1,
     }
 
@@ -66,7 +66,7 @@ namespace FlyDisk.Models
 
         /// <summary>
         /// 是否启用掉电保护（SSD 日志写回）。**仅极速模式且本次启用 L2 时有效**；
-        /// 无 L2 的极速盘退化为内存写回（P3 实现）。
+        /// 无 L2 的极速盘退化为纯内存写回（不能开掉电保护）。
         /// </summary>
         public bool JournalEnabled { get; set; } = true;
 
@@ -145,7 +145,7 @@ namespace FlyDisk.Models
         /// <summary>
         /// 写策略。P3（W6-2）起由 `CachedPhysicalDisk` 消费：
         /// Deferred = 先确认到 RAM、按窗口落盘（极速模式）；WriteThrough = 每次写直接落源（安全模式）。
-        /// 日志写回仍由 <see cref="JournalEnabled"/> 控制（W6-3，尚未实现）。
+        /// 日志写回由 <see cref="JournalEnabled"/> 控制（W6-3，需该盘有 L2 缓存卷）。
         /// </summary>
         public WritePolicy Write { get; init; }
 

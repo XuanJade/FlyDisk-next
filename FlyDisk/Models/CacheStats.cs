@@ -73,10 +73,10 @@ namespace FlyDisk.Models
         /// <summary>本次会话的加速模式</summary>
         public CacheMode Mode { get; set; } = CacheMode.Safe;
 
-        /// <summary>策略里的写模式；P3 之前引擎不会真的执行 Deferred</summary>
+        /// <summary>策略里的写模式；极速模式会真正执行 Deferred（RAM 写回）</summary>
         public WritePolicy WriteStrategy { get; set; } = WritePolicy.WriteThrough;
 
-        /// <summary>极速 + 启用 L2 + 用户勾选时的有效值；P3 前只是配置</summary>
+        /// <summary>极速 + 启用 L2 + 用户勾选时的有效值；为真时启动 wb.journal</summary>
         public bool JournalEnabled { get; set; }
 
         /// <summary>写回窗口（毫秒）；安全模式为 0</summary>
