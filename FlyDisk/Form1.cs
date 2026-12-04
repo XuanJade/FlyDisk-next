@@ -3037,6 +3037,10 @@ namespace FlyDisk
                     (long)stats.PreheatDoneBlocks * 100 / stats.PreheatTotalBlocks, 0, 100);
                 text += Locale.T("mode.status.preheat", percent);
             }
+            if (stats?.WriteBackEnabled == true && stats.PendingWriteBlocks > 0)
+            {
+                text += Locale.T("mode.status.writeBack", stats.PendingWriteBlocks);
+            }
             return text;
         }
 

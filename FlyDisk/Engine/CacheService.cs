@@ -752,6 +752,16 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
+        /// 只查 L1、**不记命中/回源统计**。写回路径拼整块时用：块若在 L1，L1 就是最新值；
+        /// 不在 L1 就直接回源，不去碰 L2 的频次与账本。
+        /// </summary>
+        public bool TryPeekL1(long blockIndex, byte[] buffer, int offset)
+        {
+            if (!_config.EnableMemoryCache) return false;
+            return InternalTryGetBlock(blockIndex, buffer, offset);
+        }
+
+        /// <summary>
         /// 记一次读块去向（三个出口各调一次）。**只写格 + 自增游标，不做任何减法**——
         /// 被覆盖的那一格原来是什么，写入侧不关心；占比由快照时的整段扫描算出来（见 <see cref="ScanReadOutcome"/>）。
         /// </summary>

@@ -422,7 +422,7 @@ namespace FlyDisk
                     Locale.T("insp.v.connCount", StatText.Num(s.ActiveConnections))));
             }
 
-            // ===== 模式：当前生效的策略（写回 P3 未实现）=====
+            // ===== 模式：当前生效的策略（安全写透传 / 极速 RAM 写回）=====
             sb.AppendLine();
             sb.AppendLine(Locale.T("insp.section.mode"));
             sb.AppendLine(StatText.Line(Locale.T("insp.f.mode"),
@@ -432,7 +432,9 @@ namespace FlyDisk
                     ? Locale.T("insp.v.readPolicySpeed", s.StreamSampleEvery, s.ReadAroundBlocks)
                     : Locale.T("insp.v.readPolicySafe")));
             sb.AppendLine(StatText.Line(Locale.T("insp.f.writePolicy"),
-                Locale.T("insp.v.writeThroughOnly")));
+                s.Mode == CacheMode.Speed
+                    ? Locale.T("insp.v.writeBack", s.DeferredWindowMs)
+                    : Locale.T("insp.v.writeThroughOnly")));
             sb.AppendLine(StatText.Line(Locale.T("insp.f.journal"),
                 s.JournalEnabled ? Locale.T("insp.v.journalConfigured") : Locale.T("insp.v.journalOff")));
 

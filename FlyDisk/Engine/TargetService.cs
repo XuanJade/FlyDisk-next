@@ -398,9 +398,8 @@ namespace FlyDisk.Engine
             }
 
             var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
-            // 写透传：WCE=0（Windows 不依赖我们的写缓存）。W6-2 开写回后才按 policy 置 true；
-            // 注意在 P3 之前不要读取 WritePolicy.Deferred（见 AGENTS.md §2.7）。
-            target.WriteCacheEnabled = false;
+            // W6-2（P3）：极速模式写回时向 Windows 报告 WCE=1；安全模式仍是写透传（WCE=0）。
+            target.WriteCacheEnabled = _config.RuntimePolicy?.Write == WritePolicy.Deferred;
             target.OnStandardInquiry += Target_OnStandardInquiry;
             target.OnUnitSerialNumberInquiry += Target_OnUnitSerialNumberInquiry;
             target.OnAuthorizationRequest += Target_OnAuthorizationRequest;
@@ -738,16 +737,28 @@ namespace FlyDisk.Engine
             _manualDisksBeforeMount = null;
             Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
 
-            // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点
+            // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点。
+            //    双写守卫已冻结（源盘可能被系统联机 / 出现同签名盘）时，L2 同样不可信：
+            //    必须按脏账本落盘，下次启动强制校验；绝不能把“源盘可能已被别人写过”的缓存标成干净。
             bool idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
-            LedgerCommit commit = !idle && cache != null ? LedgerCommit.Dirty
-                : cache != null ? LedgerCommit.Clean
-                : LedgerCommit.None;
+            bool sourceFaulted = disk?.WritesBlocked == true;
+            LedgerCommit commit = cache == null ? LedgerCommit.None
+                : (!idle || sourceFaulted) ? LedgerCommit.Dirty
+                : LedgerCommit.Clean;
             LastLedgerCommit = commit;
+
+            // 写回（干净路径）：target 已停、在途命令已退出，先把脏块刷到源盘，再冻结 L2 / 落账本。
+            // 这样账本包含最后一批 UpdateBlock，容器与索引仍一致；失败会保留脏块重试，绝不带脏块退出。
+            if (idle)
+            {
+                disk?.DrainWrites();
+            }
 
             if (commit == LedgerCommit.Dirty)
             {
-                LogService.DebugFile("停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
+                LogService.DebugFile(sourceFaulted
+                    ? "停止：双写守卫已冻结写路径，本次账本标记为脏（下次启动要求校验）"
+                    : "停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
             }
 
             // ④a 提交账本：脏路径只写 index.bin，不碰容器
@@ -778,6 +789,9 @@ namespace FlyDisk.Engine
                 }
                 LogService.DebugFile($"停止：在途命令已退出（共等待约 {waitedMs / 1000} 秒），继续释放资源");
             }
+
+            // 写回（脏路径）：账本已按脏提交，等所有在途命令真正退出后再刷；源盘数据仍必须写完。
+            if (!idle) disk?.DrainWrites();
 
             // ④b 释放：关容器、清索引、归还 Slab
             try
@@ -1012,7 +1026,11 @@ namespace FlyDisk.Engine
                 ReadSectorsTotal = _disk?.ReadSectorsTotal ?? 0,
                 ReadFullHitCommandsTotal = _disk?.ReadFullHitCommandsTotal ?? 0,
                 WriteCommandsTotal = _disk?.WriteCommandsTotal ?? 0,
-                WriteSectorsTotal = _disk?.WriteSectorsTotal ?? 0
+                WriteSectorsTotal = _disk?.WriteSectorsTotal ?? 0,
+                WriteBackEnabled = _disk?.WriteBackEnabled ?? false,
+                PendingWriteBlocks = _disk?.PendingWriteBlocks ?? 0,
+                PendingWriteBytes = _disk?.PendingWriteBytes ?? 0,
+                WriteBackFlushesTotal = _disk?.WriteBackFlushesTotal ?? 0
             };
 
             _cache?.FillSnapshot(stats);

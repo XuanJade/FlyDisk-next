@@ -128,8 +128,8 @@ namespace FlyDisk.Models
     /// 一次会话的**完整策略**——由该盘的模式 + 配置推导，引擎各层只认它，不再各自解释模式字符串。
     ///
     /// **解析时机**：`Form1.BuildSessionConfig` 在创建会话时解析一次，挂到
-    /// `DiskConfig.RuntimePolicy`（不落盘）。P0-PR1 只解析并落诊断日志；
-    /// PR2 才由 `TargetService` 交给 L1/L2/读写路径，P3 才允许消费 <see cref="Write"/>。
+    /// `DiskConfig.RuntimePolicy`（不落盘）。PR2 由 `TargetService` 交给 L1/L2/读写路径；
+    /// P3（W6-2）起 `CachedPhysicalDisk` 消费 `Write`：Deferred = RAM 写回，WriteThrough = 直接写源。
     /// </summary>
     public sealed class CachePolicy
     {
@@ -143,8 +143,9 @@ namespace FlyDisk.Models
         public CacheMode Mode { get; init; }
 
         /// <summary>
-        /// 写策略。**P3 之前引擎不得读取本字段**：当前只有写透传实现，
-        /// 提前按 <see cref="WritePolicy.Deferred"/> 行事等于丢用户数据。
+        /// 写策略。P3（W6-2）起由 `CachedPhysicalDisk` 消费：
+        /// Deferred = 先确认到 RAM、按窗口落盘（极速模式）；WriteThrough = 每次写直接落源（安全模式）。
+        /// 日志写回仍由 <see cref="JournalEnabled"/> 控制（W6-3，尚未实现）。
         /// </summary>
         public WritePolicy Write { get; init; }
 

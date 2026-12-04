@@ -68,7 +68,7 @@ namespace FlyDisk.Models
         /// <summary>冻结原因（已本地化）；未冻结时为空</summary>
         public string SourceGuardMessage { get; set; } = string.Empty;
 
-        // ===== 模式 / 策略（P0-PR2 读侧；写回 P3 未实现）=====
+        // ===== 模式 / 策略（P0-PR2 读侧；W6-2 极速 RAM 写回）=====
 
         /// <summary>本次会话的加速模式</summary>
         public CacheMode Mode { get; set; } = CacheMode.Safe;
@@ -119,6 +119,20 @@ namespace FlyDisk.Models
 
         public long WriteCommandsTotal { get; set; }
         public long WriteSectorsTotal { get; set; }
+
+        // ===== RAM 写回（W6-2）=====
+
+        /// <summary>本次会话是否启用了 RAM 写回（仅极速模式）</summary>
+        public bool WriteBackEnabled { get; set; }
+
+        /// <summary>尚未落盘的脏块数</summary>
+        public int PendingWriteBlocks { get; set; }
+
+        /// <summary>尚未落盘的脏字节数</summary>
+        public long PendingWriteBytes { get; set; }
+
+        /// <summary>累计落盘的批次数（诊断用）</summary>
+        public long WriteBackFlushesTotal { get; set; }
 
         // ===== 读块去向的滑动窗口（见 后续待办.md 第七节）=====
         // 口径：**按读取量滑动，不是按时间**——"近 1MB" = 最近读过的 1MB 数据量。

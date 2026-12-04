@@ -16,6 +16,7 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using DiskAccessLibrary;
@@ -26,7 +27,7 @@ using SCSI;
 namespace FlyDisk.Engine
 {
     /// <summary>
-    /// LUN 后端：把"两级缓存 + 写透传"插在 SCSI 命令与物理盘原始扇区之间。
+    /// LUN 后端：把"两级缓存 + 写策略（安全写透传 / 极速 RAM 写回）"插在 SCSI 命令与物理盘原始扇区之间。
     /// 只需实现大库 <see cref="Disk"/> 抽象类的 4 个成员（<see cref="ReadSectors"/> / <see cref="WriteSectors"/> /
     /// <see cref="BytesPerSector"/> / <see cref="Size"/>）——PDU 编解码、登录协商、SCSI 命令分发全部由 ISCSI 包负责。
     ///
@@ -35,13 +36,13 @@ namespace FlyDisk.Engine
     /// 请求可能与块边界不对齐（MBR 那 512 字节就是一个典型），此时缓存照样可用（只拷需要的那一段），
     /// 未命中时读整块、只把请求覆盖的部分拷给上层。
     ///
-    /// **写路径**：直透物理盘原始扇区，然后逐块处置缓存——**整块被写请求完整覆盖**的块用写数据就地刷新
-    /// （写命中刷新，W1），残缺的首尾块才作废（见 后续待办.md 的 W1 定稿）。
-    /// 不做 WriteBack（延迟写回）：MVP 保持"写已落盘"，断电安全天然满足。
+    /// **写路径**：安全模式直透物理盘原始扇区，然后逐块处置缓存——整块被完整覆盖的块用写数据就地刷新
+    /// （W1），残缺的首尾块才作废。极速模式走 <see cref="WriteBackBuffer"/>：写只拼块、立即返回，
+    /// 读先查缓冲；后台按窗口合并落盘，FLUSH/FUA 同步落盘，停止时 <see cref="DrainWrites"/> 刷干净。
     /// 与阶段一"写一字节 ⇒ 整份文件缓存失效"相比，这是块设备形态带来的架构红利。
     ///
-    /// 线程前提：本类的调用者是库的 target 工作线程（每个 target 一个后台线程串行执行命令），
-    /// 因此 <see cref="_scratch"/> 可以复用、<see cref="PhysicalDiskHandle"/> 可以共用文件指针。
+    /// 线程前提：SCSI 读写由库的 target 工作线程串行执行；写回模式下另有 <see cref="_flusher"/> 后台线程。
+    /// 两者都通过 <see cref="_ioLock"/> 串行化，<see cref="_scratch"/> 与缓存/L2 不会并发访问。
     /// </summary>
     public sealed class CachedPhysicalDisk : Disk, IFlushableBlockDevice
     {
@@ -89,6 +90,19 @@ namespace FlyDisk.Engine
         // SCSI 读写与预热共用：预热是后台线程，必须在同一把锁内访问 CacheService/L2。
         private readonly object _ioLock = new();
 
+        // ===== RAM 写回（W6-2）=====
+        // 只有极速模式（Write=Deferred）才创建；安全模式保持写透传。
+        private readonly WriteBackBuffer? _writeBack;
+        private readonly int _writeBackWindowMs;
+        private readonly ManualResetEventSlim? _flushSignal;
+        private readonly Thread? _flusher;
+        private volatile bool _flushStop;
+        private long _writeBackFlushes;
+        private long _writeBackReads;
+
+        /// <summary>单次落盘批量的上限（4 MiB）：连续块合并成一次源写，同时避免长时间占着 IO 锁。</summary>
+        private const int MaxFlushBatchBytes = 4 * 1024 * 1024;
+
         public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize, CachePolicy policy)
         {
             if (blockSize <= 0) throw new ArgumentOutOfRangeException(nameof(blockSize));
@@ -102,6 +116,40 @@ namespace FlyDisk.Engine
             MaxMergedBlocks = Math.Max(1, MaxMergedReadBytes / BlockSize);
             _scratch = new byte[blockSize];
             _readBuffer = new byte[MaxMergedBlocks * BlockSize];
+
+            // W6-2：极速模式（Write=Deferred）才开写回；安全模式仍是写透传。
+            // 写回窗口来自模式条目（默认 2000 ms），到期由后台线程把脏块按 LBA 顺序合并落盘。
+            if (policy.Write == WritePolicy.Deferred)
+            {
+                _writeBack = new WriteBackBuffer(blockSize, ResolveDirtyCap(blockSize));
+                _writeBackWindowMs = Math.Clamp(policy.DeferredWindowMs,
+                    CachePolicy.MinDeferredWindowMs, CachePolicy.MaxDeferredWindowMs);
+                _flushSignal = new ManualResetEventSlim(false);
+                _flusher = new Thread(FlushLoop)
+                {
+                    IsBackground = true,
+                    Name = "FlyDisk.WriteBack",
+                };
+                _flusher.Start();
+                LogService.DebugFile($"写回：已启用（窗口 {_writeBackWindowMs} ms，脏上限 " +
+                                     $"{_writeBack.MaxBytes / 1024 / 1024} MiB）");
+            }
+        }
+
+        /// <summary>写回脏数据上限：min(物理内存 / 8, 2 GiB)，至少 64 块，避免小内存机器上一块都放不下。</summary>
+        private static long ResolveDirtyCap(int blockSize)
+        {
+            const long MaxDirtyBytes = 2L * 1024 * 1024 * 1024;
+            long cap = 512L * 1024 * 1024;
+            if (SystemMemory.TryRead(out MemoryStatus memory) && memory.TotalPhysicalBytes > 0)
+            {
+                ulong eighth = memory.TotalPhysicalBytes / 8;
+                cap = eighth > (ulong)MaxDirtyBytes ? MaxDirtyBytes : (long)eighth;
+            }
+            // 下限 64 MiB：单条 SCSI 写最大 16 MiB（MaxTransferLength=32768 扇区），
+            // 否则小内存机器上一条大请求就会“容量不够、整条失败”。
+            long minimum = Math.Max((long)blockSize * 64, 64L * 1024 * 1024);
+            return Math.Max(minimum, Math.Min(cap, MaxDirtyBytes));
         }
 
         public override int BytesPerSector => _raw.BytesPerSector;
@@ -132,14 +180,14 @@ namespace FlyDisk.Engine
         public void Close()
         {
             lock (_lifecycleLock) _closed = true;
+            _flushStop = true;
+            _flushSignal?.Set();   // 唤醒写回线程退出；剩余脏块由 DrainWrites 同步刷
         }
 
         /// <summary>
-        /// SCSI SYNCHRONIZE CACHE / FUA 的落盘点。
-        ///
-        /// 现在是写透传：物理盘句柄带 <c>FILE_FLAG_WRITE_THROUGH</c>，每次写完成即已落盘，
-        /// 所以这里只确认“没有关闭”。W6-2 开写回后，在同一把 <see cref="_ioLock"/> 下
-        /// drain <c>WriteBackBuffer</c>；接口与 SCSI 侧的调用点都不再变。
+        /// SCSI SYNCHRONIZE CACHE / FUA 的落盘点：把**全部**未落盘的脏块同步写到源盘后才返回。
+        /// 这是 Windows 眼里“数据已持久化”的那一刻，写回形态下必须真的落盘。
+        /// 写透传形态没有缓冲，为空操作。
         /// </summary>
         public void Flush()
         {
@@ -149,6 +197,9 @@ namespace FlyDisk.Engine
                 lock (_ioLock)
                 {
                     if (_closed) throw new IOException(Locale.T("engine.disk.stopped"));
+                    if (_writeBack != null && WritesBlocked)
+                        throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
+                    FlushAllLocked();
                 }
             }
             finally
@@ -157,11 +208,276 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>SYNCHRONIZE CACHE(10/16) 的范围版本；写透传下与 <see cref="Flush"/> 等价。</summary>
-        public void FlushRange(long lba, long blockCount) => Flush();
+        /// <summary>
+        /// SYNCHRONIZE CACHE(10/16) / FUA 的范围版本。参数是 **SCSI 逻辑块（扇区）**，
+        /// 不是缓存块：这里换算成块号后只刷覆盖到的脏块；范围外的脏块留给后台线程。
+        /// </summary>
+        public void FlushRange(long lba, long sectorCount)
+        {
+            if (_writeBack == null)
+            {
+                Flush();
+                return;
+            }
+
+            EnterCommand();
+            try
+            {
+                lock (_ioLock)
+                {
+                    if (_closed) throw new IOException(Locale.T("engine.disk.stopped"));
+                    if (WritesBlocked) throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
+                    if (sectorCount <= 0)
+                    {
+                        FlushAllLocked();
+                        return;
+                    }
+
+                    long byteStart = lba * BytesPerSector;
+                    long byteEnd = byteStart + sectorCount * BytesPerSector;
+                    long firstBlock = byteStart / BlockSize;
+                    long lastBlock = (byteEnd - 1) / BlockSize;
+                    FlushRangeLocked(firstBlock, lastBlock);
+                }
+            }
+            finally
+            {
+                ExitCommand();
+            }
+        }
+
+        /// <summary>
+        /// 停止 / 关机时的写回收尾：停掉后台线程，把剩余脏块**同步刷干净**。
+        ///
+        /// **绝不带脏块退出**：源写失败就保留脏块、1 秒后重试，直到成功；
+        /// 调用方已经 stop target 并 Close()，不会再有新写进来。卡住时只能由用户结束进程
+        /// （与停机序列“永不强放”的口径一致）。
+        /// </summary>
+        public void DrainWrites()
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null) return;
+
+            _flushStop = true;
+            _flushSignal?.Set();
+            try { _flusher?.Join(); }
+            catch (Exception ex) { LogService.DebugFile($"写回线程退出等待失败（继续同步刷）：{ex.Message}"); }
+
+            // 双写守卫已冻结：源盘可能同时被 Windows 写，继续写回可能损坏数据。
+            // 宁可丢掉这批已确认但未落盘的数据，也不能制造双写；日志留证。
+            if (WritesBlocked)
+            {
+                int dropped = buffer.Count;
+                buffer.Clear();
+                LogService.DebugFile($"写回 drain：双写守卫已冻结写路径，放弃 {dropped} 块未落盘数据（避免双写）");
+                return;
+            }
+
+            int failures = 0;
+            while (buffer.Count > 0)
+            {
+                try
+                {
+                    lock (_ioLock) FlushAllLocked();
+                    failures = 0;
+                }
+                catch (Exception ex)
+                {
+                    if (WritesBlocked)
+                    {
+                        int dropped = buffer.Count;
+                        buffer.Clear();
+                        LogService.DebugFile($"写回 drain：写路径被冻结，放弃 {dropped} 块未落盘数据（避免双写）");
+                        return;
+                    }
+
+                    failures++;
+                    LogService.DebugFile($"写回 drain 第 {failures} 次失败（仍剩 {buffer.Count} 块）：{ex.Message}");
+                    Thread.Sleep(1000);
+                }
+            }
+        }
+
+        /// <summary>后台写回线程：每 <see cref="_writeBackWindowMs"/> 刷一批；失败保留脏块，稍后重试。</summary>
+        private void FlushLoop()
+        {
+            while (!_flushStop)
+            {
+                try
+                {
+                    _flushSignal!.Wait(_writeBackWindowMs);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (_flushStop) return;
+
+                // 双写守卫已冻结：绝不向可能同时被 Windows 写的源盘写回。留在 RAM 里，停止时按“放弃”处理。
+                if (WritesBlocked) continue;
+
+                // 一次窗口内尽量把积压刷完；每批之间放开 IO 锁 1 ms，让前台 SCSI 读写插队，
+                // 避免一次 2 GiB 的积压把读延迟拖到秒级。批与批之间失败则留给下一拍。
+                while (!_flushStop)
+                {
+                    bool wrote;
+                    try
+                    {
+                        lock (_ioLock)
+                        {
+                            if (_closed) return;
+                            wrote = FlushBatchLocked(MaxFlushBatchBytes);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // 源盘写失败：脏块已经在缓冲里保留，下一拍再试；绝不能在这里丢块。
+                        LogService.DebugFile($"写回线程刷盘失败（保留脏块，稍后重试）：{ex.Message}");
+                        Thread.Sleep(500);
+                        break;
+                    }
+
+                    if (!wrote) break;
+                    Thread.Sleep(1);
+                }
+            }
+        }
+
+        /// <summary>把当前全部脏块按 LBA 顺序分批写完；源写失败时抛异常，未写的块保留。</summary>
+        private void FlushAllLocked()
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null) return;
+            while (buffer.Count > 0)
+            {
+                if (!FlushBatchLocked(MaxFlushBatchBytes)) break;
+            }
+        }
+
+        /// <summary>只刷指定块号区间的脏块（FUA / SYNCHRONIZE CACHE 范围）。</summary>
+        private void FlushRangeLocked(long firstBlock, long lastBlock)
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null) return;
+            while (true)
+            {
+                List<KeyValuePair<long, byte[]>> batch = buffer.TakeRange(firstBlock, lastBlock, 1024);
+                if (batch.Count == 0) return;
+                WriteBatchLocked(batch);
+            }
+        }
+
+        /// <summary>取一批脏块落盘；返回 false = 没有脏块可写。</summary>
+        private bool FlushBatchLocked(long maxBytes)
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null || buffer.Count == 0) return false;
+            if (WritesBlocked)
+            {
+                throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
+            }
+
+            int maxBlocks = Math.Max(1, (int)Math.Min(int.MaxValue, maxBytes / BlockSize));
+            List<KeyValuePair<long, byte[]>> batch = buffer.Take(maxBlocks);
+            if (batch.Count == 0) return false;
+            WriteBatchLocked(batch);
+            return true;
+        }
+
+        /// <summary>
+        /// 把一批脏块按块号升序写成连续的源写（最多 <see cref="MaxFlushBatchBytes"/>），
+        /// 写成功后才从缓冲移除；每块落盘后顺手刷新缓存里已有的副本，避免留下旧值。
+        /// </summary>
+        private void WriteBatchLocked(List<KeyValuePair<long, byte[]>> batch)
+        {
+            int index = 0;
+            while (index < batch.Count)
+            {
+                long runStart = batch[index].Key;
+                int runBlocks = 1;
+                while (index + runBlocks < batch.Count &&
+                       batch[index + runBlocks].Key == runStart + runBlocks &&
+                       (long)(runBlocks + 1) * BlockSize <= MaxFlushBatchBytes)
+                {
+                    runBlocks++;
+                }
+
+                // 盘容量不是块大小整数倍时，最后一块只有一部分落在源上：
+                // 只能写 Size 以内的字节，绝不能把整块（含补零）写穿盘尾。
+                long runOffset = runStart * BlockSize;
+                long runEndOffset = runOffset + (long)runBlocks * BlockSize;
+                int runBytes = runEndOffset <= Size ? runBlocks * BlockSize : (int)(Size - runOffset);
+                if (runBytes <= 0)
+                {
+                    // 理论上不会把盘尾之外的块放进缓冲；真出现就丢弃，避免死循环。
+                    for (int i = 0; i < runBlocks; i++)
+                    {
+                        _writeBack!.Remove(runStart + i, batch[index + i].Value);
+                    }
+                    index += runBlocks;
+                    continue;
+                }
+
+                byte[] run = new byte[runBytes];
+                int copied = 0;
+                for (int i = 0; i < runBlocks && copied < runBytes; i++)
+                {
+                    int count = Math.Min(BlockSize, runBytes - copied);
+                    Buffer.BlockCopy(batch[index + i].Value, 0, run, copied, count);
+                    copied += count;
+                }
+
+                // 失败就抛：调用方保留这一批脏块，稍后重试。
+                _raw.Write(runOffset, run, 0, runBytes);
+
+                for (int i = 0; i < runBlocks; i++)
+                {
+                    long blockIndex = runStart + i;
+                    byte[] data = batch[index + i].Value;
+                    try
+                    {
+                        // 源盘已是新值；缓存里若还有旧副本，必须同步改成新值。
+                        _cache.UpdateBlock(blockIndex, data, 0);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 缓存刷新失败不能留下旧副本：作废它，下次读回源。
+                        LogService.DebugFile($"写回落盘后刷新缓存失败（改为作废）：{ex.Message}");
+                        try { _cache.InvalidateRange(blockIndex, 1); } catch { /* 缓存故障已记录 */ }
+                    }
+
+                    _writeBack!.Remove(blockIndex, data);
+                }
+
+                Interlocked.Increment(ref _writeBackFlushes);
+                index += runBlocks;
+            }
+        }
+
+        /// <summary>拼整块用：L1 有就用 L1，否则从源读一整块（盘尾残块补零）。</summary>
+        private byte[] LoadBlockForWrite(long blockIndex)
+        {
+            var block = new byte[BlockSize];
+            if (_cache.TryPeekL1(blockIndex, block, 0)) return block;
+            ReadWholeBlockFromDisk(blockIndex, block);
+            return block;
+        }
 
         /// <summary>写是否已被双写守卫冻结（源盘被联机 / 同签名盘在线）。</summary>
         public bool WritesBlocked => Volatile.Read(ref _writeFault) != null;
+
+        /// <summary>本次会话是否启用了 RAM 写回。</summary>
+        public bool WriteBackEnabled => _writeBack != null;
+
+        /// <summary>尚未落盘的脏块数（UI 快照用；与写回线程并发读安全）。</summary>
+        public int PendingWriteBlocks => _writeBack?.Count ?? 0;
+
+        /// <summary>尚未落盘的脏字节数。</summary>
+        public long PendingWriteBytes => _writeBack?.Bytes ?? 0;
+
+        /// <summary>累计落盘批次数（诊断用）。</summary>
+        public long WriteBackFlushesTotal => Interlocked.Read(ref _writeBackFlushes);
 
         /// <summary>冻结原因（已本地化）；未冻结时为 null。</summary>
         public string? WriteBlockMessage => Volatile.Read(ref _writeFault);
@@ -173,6 +489,8 @@ namespace FlyDisk.Engine
         public bool BlockWrites(string message)
         {
             if (string.IsNullOrWhiteSpace(message)) message = Locale.T("engine.guard.writeBlocked");
+            // 注意：**不能**在这里唤醒写回线程。冻结的原因可能是源盘已被系统重新联机（双写），
+            // 此时把缓冲里的写刷回源盘正是 W3 要防的事；FlushLoop / Flush / Drain 都会检查 WritesBlocked。
             return Interlocked.CompareExchange(ref _writeFault, message, null) == null;
         }
 
@@ -252,6 +570,20 @@ namespace FlyDisk.Engine
 
                 for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
                 {
+                    // 写回缓冲里的块是权威值（可能还没落盘），必须排在 L1/L2 之前；
+                    // 否则缓存里若还留着写之前的旧副本，会把旧数据返回给上层。
+                    if (_writeBack != null && _writeBack.TryGet(blockIndex, _scratch, 0))
+                    {
+                        if (runBlocks > 0)
+                        {
+                            ReadMissedRun(runStart, runBlocks, result, requestStart, requestEnd, lastBlock);
+                            runBlocks = 0;
+                        }
+                        CopyBlockToResult(_scratch, 0, blockIndex, result, requestStart, requestEnd);
+                        Interlocked.Increment(ref _writeBackReads);
+                        continue;
+                    }
+
                     // 命中：只把请求真正覆盖的那一段拷回去（边界块也一样）
                     if (_cache.TryGetBlock(blockIndex, _scratch, 0))
                     {
@@ -394,6 +726,66 @@ namespace FlyDisk.Engine
             return false;
         }
 
+        /// <summary>
+        /// 写回路径：把请求覆盖的每一块拼进缓冲（整块覆盖直接拷，部分覆盖先读旧块再打补丁）。
+        /// **不在这里写源盘、也不在这里改缓存**：源盘在 Flush/Drain 时才写；缓存里若还留着旧副本，
+        /// 读路径会先命中写回缓冲，不会读到旧值，落盘后再由 <see cref="WriteBatchLocked"/> 刷新缓存。
+        ///
+        /// 容量背压：新块会让脏数据超过上限时，同步刷一批最靠前的块；刷不动就把写失败上报（SCSI Medium Error）。
+        /// </summary>
+        private void WriteBackLocked(long offset, byte[] data, long firstBlock, long lastBlock)
+        {
+            WriteBackBuffer buffer = _writeBack!;
+
+            // 先数新块并预留容量：源写失败必须在**修改缓冲之前**抛出。
+            // 否则宿主看到“写失败”，块却留在 RAM 里稍后落盘，等于失败的写部分生效。
+            long newBlocks = 0;
+            for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+            {
+                if (!buffer.Contains(blockIndex)) newBlocks++;
+            }
+            while (buffer.Bytes + newBlocks * BlockSize > buffer.MaxBytes)
+            {
+                if (!FlushBatchLocked(MaxFlushBatchBytes))
+                {
+                    throw new IOException("写回缓冲已满且无法落盘");
+                }
+            }
+
+            // 阶段 1：把每一块的整块缓冲准备好。读旧块可能失败（源盘错误），
+            // 此时缓冲表还没动过，直接向上抛成 SCSI Medium Error 即可。
+            var prepared = new List<(long BlockIndex, byte[] Data, bool IsNew)>();
+            for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+            {
+                long blockStart = blockIndex * BlockSize;
+                long copyStart = Math.Max(blockStart, offset);
+                long copyEnd = Math.Min(blockStart + BlockSize, offset + data.Length);
+                int count = (int)(copyEnd - copyStart);
+                if (count <= 0) continue;
+
+                if (buffer.TryGetBuffer(blockIndex, out byte[] existing))
+                {
+                    prepared.Add((blockIndex, existing, false));
+                }
+                else
+                {
+                    bool fullOverwrite = copyStart == blockStart && count == BlockSize;
+                    byte[] block = fullOverwrite ? new byte[BlockSize] : LoadBlockForWrite(blockIndex);
+                    prepared.Add((blockIndex, block, true));
+                }
+            }
+
+            // 阶段 2：纯内存拷贝 + 入表，不分配、不读盘，不会半途失败。
+            foreach ((long blockIndex, byte[] block, bool isNew) in prepared)
+            {
+                long blockStart = blockIndex * BlockSize;
+                long copyStart = Math.Max(blockStart, offset);
+                int count = (int)(Math.Min(blockStart + BlockSize, offset + data.Length) - copyStart);
+                if (isNew) buffer.Add(blockIndex, block);
+                Buffer.BlockCopy(data, (int)(copyStart - offset), block, (int)(copyStart - blockStart), count);
+            }
+        }
+
         #endregion
 
         #region 写
@@ -425,6 +817,16 @@ namespace FlyDisk.Engine
                 long offset = lba * bytesPerSector;
                 long firstBlock = offset / BlockSize;
                 long lastBlock = (offset + data.Length - 1) / BlockSize;
+
+                // W6-2：极速模式先进 RAM 写回缓冲，命令立即返回；后台窗口到期 / Flush / 停止时再落盘。
+                // 安全模式（WriteThrough）继续走下面的原路径。
+                if (_writeBack != null)
+                {
+                    WriteBackLocked(offset, data, firstBlock, lastBlock);
+                    Interlocked.Increment(ref _writeCommands);
+                    Interlocked.Add(ref _writeSectors, sectorCount);
+                    return;
+                }
 
                 // ① 先落盘（写透传，不经缓存）
                 try

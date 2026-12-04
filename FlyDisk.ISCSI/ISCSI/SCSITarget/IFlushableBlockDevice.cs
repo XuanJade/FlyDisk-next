@@ -24,9 +24,10 @@ namespace SCSI
         void Flush();
 
         /// <summary>
-        /// 把 [<paramref name="lba"/>, <paramref name="lba"/> + <paramref name="blockCount"/>) 范围刷到稳定介质。
-        /// <paramref name="blockCount"/> = 0 表示"到设备末尾"。
+        /// 把 [<paramref name="lba"/>, <paramref name="lba"/> + <paramref name="sectorCount"/>) 范围刷到稳定介质。
+        /// 参数是 **SCSI 逻辑块（扇区）**，与 SYNCHRONIZE CACHE / FUA 的 CDB 字段同口径；
+        /// 实现方按自己的块几何换算。<paramref name="sectorCount"/> = 0 表示"到设备末尾"。
         /// </summary>
-        void FlushRange(long lba, long blockCount);
+        void FlushRange(long lba, long sectorCount);
     }
 }
