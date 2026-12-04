@@ -91,6 +91,9 @@ namespace FlyDisk.Engine
         // 不在热路径上反复读 config，也避免"数据面各处各解释一次模式"。
         private readonly double _evictionThreshold;
         private readonly double _stopCachingThreshold;
+        // L1 硬上限（字节）：0 = 不设上限；正数 = 已分配 Slab 字节不得超过它。由 ResolveL1MaxBytes 算出。
+        private readonly long _l1MaxBytes;
+        private int _l1CapLogged;
 
         // ===== 非托管内存池（按 Slab 分组的空闲链，见 关于内存缓存的进一步讨论.md §6.9/§6.10）=====
         // 为什么不再用"一张全局空闲栈"：整 Slab 空闲时要能把这个 Slab **从流通中隔出来**并还给系统，
@@ -191,6 +194,8 @@ namespace FlyDisk.Engine
             _config = config;
             _evictionThreshold = policy.EvictionThreshold;
             _stopCachingThreshold = policy.StopCachingThreshold;
+            long physicalBytes = SystemMemory.TryRead(out MemoryStatus memory) ? (long)memory.TotalPhysicalBytes : 0;
+            _l1MaxBytes = ResolveL1MaxBytes(policy.L1MaxBytes, physicalBytes);
             _blockSize = geometry.BlockSize;
             _slabBytes = geometry.SlabBytes;
             _slotsPerSlab = geometry.SlotsPerSlab;
@@ -233,7 +238,8 @@ namespace FlyDisk.Engine
             // 这些参数没有 UI 控件，落盘一行留痕，便于事后核对"我改的值到底生效了没有"
             LogService.DebugFile(
                 $"CacheService：模式 {policy.Mode} / 淘汰参数 时间轮窗口 {_windowSeconds} 秒 / 宽限 {_graceSeconds} 秒 / 单批 {_batchBlocks} 块 / " +
-                $"阈值 {_evictionThreshold:P0}→{_stopCachingThreshold:P0} / 淘汰{(_evictionEnabled ? "已启用" : "未启用")}");
+                $"阈值 {_evictionThreshold:P0}→{_stopCachingThreshold:P0} / 淘汰{(_evictionEnabled ? "已启用" : "未启用")} / " +
+                $"L1 上限 {(_l1MaxBytes > 0 ? (_l1MaxBytes / (1024 * 1024)).ToString() + " MiB" : "按水位（不限）")}");
 
             // SSD 二级缓存（L2）：用户配了它，就必须让它真的生效——**初始化失败直接终止启动**，
             // 不再静默降级为"仅 L1"（否则用户以为在加速，其实 L2 根本没上，而且毫不知情）。
@@ -247,6 +253,10 @@ namespace FlyDisk.Engine
                 catch (L2LedgerUnusableException)
                 {
                     throw;   // 账本不可用：原样上抛（消息已本地化，UI 直接展示并引导用户去「管理 L2」）
+                }
+                catch (L2MemoryBudgetException)
+                {
+                    throw;   // 配置过大（W4）：消息已本地化，原样上抛，不包成泛化的初始化失败
                 }
                 catch (Exception ex)
                 {
@@ -265,6 +275,21 @@ namespace FlyDisk.Engine
         }
 
         private static int Clamp(int value, int min, int max) => value < min ? min : (value > max ? max : value);
+
+        /// <summary>
+        /// 把配置里的 L1 上限解析成**实际生效的字节数**：0 = 自动（物理内存 25%，最低 256 MiB）；
+        /// -1 = 不设硬上限（返回 0，只靠水位）；正数 = 用户指定值。
+        /// 读不到物理内存时返回 0（不设上限），绝不因为一次查询失败把缓存整个关掉。
+        /// </summary>
+        public static long ResolveL1MaxBytes(long configuredBytes, long totalPhysicalBytes)
+        {
+            if (configuredBytes < 0) return 0;
+            if (configuredBytes > 0) return configuredBytes;
+            if (totalPhysicalBytes <= 0) return 0;
+
+            const long Minimum = 256L * 1024 * 1024;
+            return Math.Max(Minimum, totalPhysicalBytes / 4);
+        }
 
         /// <summary>当前绝对秒（相对系统启动；int 值域足够运行期使用）</summary>
         private static int NowSeconds() => (int)(Environment.TickCount64 / 1000);
@@ -286,6 +311,7 @@ namespace FlyDisk.Engine
         public CacheStats FillSnapshot(CacheStats stats)
         {
             stats.TotalCacheSize = TotalCacheSize;
+            stats.L1MaxBytes = _l1MaxBytes;
             stats.UsedSlots = UsedSlots;
             stats.FreeSlots = FreeSlots;
             stats.CachedBlocks = CachedBlocks;
@@ -481,6 +507,22 @@ namespace FlyDisk.Engine
                 return slot;
             }
 
+            // 已达 L1 硬上限：**先按 LRU 腾槽位，绝不再扩池**。
+            // 系统内存水位可能还没到，但硬上限是独立约束（W2）；腾不出槽位就让本块不进 L1。
+            if (_l1MaxBytes > 0 && TotalCacheSize + _slabBytes > _l1MaxBytes)
+            {
+                for (int i = 0; i < 4 && Interlocked.Read(ref _usedSlots) > 0; i++)
+                {
+                    int removed = EvictBatch(_batchBlocks);
+                    if (removed <= 0) break;
+                    if (TakeFreeSlot(out slot)) return slot;
+                }
+
+                // 淘汰后可能留下整块空闲的 Slab；尽快还给系统，让 TotalCacheSize 真正降下来。
+                ReleaseIdleSlabs();
+                if (TakeFreeSlot(out slot)) return slot;
+            }
+
             if (_evictionEnabled && Interlocked.Read(ref _usedSlots) > 0 &&
                 GetSystemMemoryLoad() >= _evictionThreshold)
             {
@@ -503,6 +545,18 @@ namespace FlyDisk.Engine
         /// <summary>分配一个新 Slab，除第 0 个槽位外的全部槽位入空闲链（调用者必须持有 _allocationLock）</summary>
         private SlotRef? AllocateSlabLocked()
         {
+            // 硬上限守卫：调用方可能刚从别的路径进来，必须在真正 Alloc 之前再检查一次（_allocationLock 内）。
+            if (_l1MaxBytes > 0 && TotalCacheSize + _slabBytes > _l1MaxBytes)
+            {
+                if (Interlocked.Exchange(ref _l1CapLogged, 1) == 0)
+                {
+                    LogService.DebugFile(
+                        $"CacheService：L1 已达硬上限 {_l1MaxBytes / (1024 * 1024)} MiB，" +
+                        $"不再扩池（当前已分配 {TotalCacheSize / (1024 * 1024)} MiB，Slab {_slabBytes / (1024 * 1024)} MiB）");
+                }
+                return null;
+            }
+
             // 冷却期内不再向系统重试：上次分配失败后的 ALLOC_FAIL_COOLDOWN_MS 里直接返回失败，
             // 调用方按"取不到槽位"处理（本块不进 L1）。这样扩池必然失败时，最多 1 秒才重试/落一次日志。
             if (Volatile.Read(ref _allocFailCooldownUntilTicks) > Environment.TickCount64)
@@ -867,6 +921,12 @@ namespace FlyDisk.Engine
             // 这时再收新块只会"刚收进来就被下一拍淘汰"，而且 AcquireSlot 会因空闲链空而**扩池**，
             // 反倒把水位往上推。于是临时把 L1 关上，等水位回落再放开（标志由 WaterLevelTick 维护）。
             if (_l1Suspended) return false;
+
+            // 硬上限已满且没有任何已缓存块可淘汰 ⇒ 再收也进不来；有块时允许继续走 AcquireSlot 的淘汰路径。
+            if (_l1MaxBytes > 0 && TotalCacheSize + _slabBytes > _l1MaxBytes && UsedSlots == 0)
+            {
+                return false;
+            }
 
             // 节拍还没跑到、但缓存已经空了的即时兜底：同样是"越线不是缓存造成的"。
             return !(currentLoad >= _evictionThreshold && UsedSlots == 0);

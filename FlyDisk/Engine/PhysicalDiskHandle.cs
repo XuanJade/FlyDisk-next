@@ -224,7 +224,7 @@ namespace FlyDisk.Engine
         /// 只查询信息，不改变磁盘状态（设置对话框用它列出各盘，启动校验也先走它）。
         /// </summary>
         /// <exception cref="IOException">盘不存在 / 打不开 / 查询失败</exception>
-        public static PhysicalDiskInfo Probe(int diskNumber)
+        public static PhysicalDiskInfo Probe(int diskNumber, bool logDetails = true)
         {
             if (diskNumber < 0)
                 throw new ArgumentOutOfRangeException(nameof(diskNumber), Locale.T("engine.disk.badDiskNumber"));
@@ -245,9 +245,13 @@ namespace FlyDisk.Engine
             FillDeviceIdentity(probe, info);
             TryQuerySeekPenalty(probe, info);
             TryQueryHotplugInfo(probe, info);
-            // 设备类型决定 L2 账本的启动前预检口径（可移动设备必须校验 / 热插拔盘可无视风险），出问题时这行是唯一线索
-            LogService.DebugFile($"磁盘 {info.DiskNumber} 总线类型 {info.BusType}，可移动介质 {info.RemovableMedia}，" +
-                                 $"设备可热插拔 {info.DeviceHotplug}（判为{(info.IsRemovableDevice ? "可移动设备" : info.IsHotPlugDisk ? "热插拔盘" : "内建盘")}）");
+            // 设备类型决定 L2 账本的启动前预检口径（可移动设备必须校验 / 热插拔盘可无视风险），出问题时这行是唯一线索。
+            // 运行期守卫会 2 秒扫一次盘号，那时必须关掉这条日志，否则诊断日志会被刷爆。
+            if (logDetails)
+            {
+                LogService.DebugFile($"磁盘 {info.DiskNumber} 总线类型 {info.BusType}，可移动介质 {info.RemovableMedia}，" +
+                                     $"设备可热插拔 {info.DeviceHotplug}（判为{(info.IsRemovableDevice ? "可移动设备" : info.IsHotPlugDisk ? "热插拔盘" : "内建盘")}）");
+            }
             return info;
         }
 
@@ -271,6 +275,15 @@ namespace FlyDisk.Engine
                 // "程序没运行时没人写过它"这条判据不成立，跨重启的 L2 缓存也就无从谈起（见类注释）。
                 if (!OfflineForTakeover(probe))
                     throw new IOException(Locale.T("engine.disk.offlineFailed", diskNumber));
+
+                // 刚把联机的源盘脱机后，partmgr 可能还缓存着"它是在线盘"的旧属性；若不刷新，
+                // 紧接着登录克隆盘时 Windows 会把克隆盘当成"冗余路径"置为脱机/只读
+                // （2026-12-04 真机日志：原状态联机 → 克隆盘 3 脱机/只读，Error 19）。
+                // 这条 IOCTL 只是让 partmgr 重新枚举，失败不影响脱机本身。
+                if (!PhysicalDiskControl.UpdateDiskProperties(probe))
+                {
+                    LogService.DebugFile($"磁盘 {diskNumber} 已脱机，但重新枚举（IOCTL_DISK_UPDATE_PROPERTIES）失败");
+                }
             }
 
             SafeFileHandle? handle = TryOpenExclusive(diskNumber, out int exclusiveError);
@@ -376,6 +389,19 @@ namespace FlyDisk.Engine
                     return false;
                 }
 
+                // 克隆盘被 partmgr 判成"源盘的冗余路径"时，Windows 会同时置脱机 + 只读；
+                // 此时 SetOnlineStatus 会以 ERROR_WRITE_PROTECT(19) 失败。必须先清掉磁盘的
+                // DISK_ATTRIBUTE_READ_ONLY，再联机（只对克隆盘做，源盘绝不能在这里被改属性）。
+                if (isClone && PhysicalDiskControl.GetOnlineStatus(probe, out bool cloneReadOnly) && cloneReadOnly)
+                {
+                    if (!ClearReadOnlyOnHandle(probe, out string clearError))
+                    {
+                        error = Locale.T("engine.online.clearReadOnlyFailed", diskNumber, clearError);
+                        return false;
+                    }
+                    LogService.DebugFile($"克隆盘 {diskNumber} 已清除只读属性，准备联机");
+                }
+
                 // 幂等：本就在线时直接成功（SetOnlineStatus 内部先查当前状态）
                 if (!PhysicalDiskControl.SetOnlineStatus(probe, online: true, persist: true))
                 {
@@ -401,6 +427,66 @@ namespace FlyDisk.Engine
             {
                 error = Locale.T("engine.online.failedWithError", diskNumber, ex.Message);
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 清除物理盘的 DISK_ATTRIBUTE_READ_ONLY（克隆盘专用）。用 <c>IOCTL_DISK_SET_DISK_ATTRIBUTES</c>
+        /// 只设置 READ_ONLY 这一位的掩码，不碰 OFFLINE 位。
+        /// </summary>
+        public static bool TryClearReadOnly(int diskNumber, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                using SafeFileHandle probe = CreateAttributeHandle(diskNumber);
+                if (probe.IsInvalid)
+                {
+                    error = Locale.T("engine.online.openFailed", diskNumber, LastErrorText());
+                    return false;
+                }
+                return ClearReadOnlyOnHandle(probe, out error);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool ClearReadOnlyOnHandle(SafeFileHandle handle, out string error)
+        {
+            error = string.Empty;
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                var attributes = new SET_DISK_ATTRIBUTES
+                {
+                    Version = 16,       // sizeof(GET_DISK_ATTRIBUTES)
+                    Persist = false,    // 克隆盘随 iSCSI 会话消失，不需要跨重启持久化
+                    Attributes = 0,
+                    AttributesMask = DISK_ATTRIBUTE_READ_ONLY
+                };
+                int size = Marshal.SizeOf<SET_DISK_ATTRIBUTES>();
+                buffer = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(attributes, buffer, false);
+
+                if (!PhysicalDiskControl.DeviceIoControl(handle, IOCTL_DISK_SET_DISK_ATTRIBUTES,
+                        buffer, (uint)size, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                {
+                    error = LastErrorText();
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
             }
         }
 
@@ -1009,6 +1095,24 @@ namespace FlyDisk.Engine
         private const uint FILE_BEGIN = 0;
         private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
         private const uint IOCTL_STORAGE_GET_HOTPLUG_INFO = 0x002D0C14;
+        private const uint IOCTL_DISK_SET_DISK_ATTRIBUTES = 0x0007C0F4;
+        private const ulong DISK_ATTRIBUTE_READ_ONLY = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SET_DISK_ATTRIBUTES
+        {
+            public uint Version;
+            [MarshalAs(UnmanagedType.U1)] public bool Persist;
+            public byte Reserved1a;
+            public byte Reserved1b;
+            public byte Reserved1c;
+            public ulong Attributes;
+            public ulong AttributesMask;
+            public uint Reserved2a;
+            public uint Reserved2b;
+            public uint Reserved2c;
+            public uint Reserved2d;
+        }
 
         /// <summary>
         /// 写不经过系统写缓存。这是"写已落盘"在本层能做到的最大程度——

@@ -62,6 +62,12 @@ namespace FlyDisk.Models
         /// <summary>当前仍连着的 iSCSI 连接数（0 = 没有发起程序挂着；-1 = 查询失败；目标未运行时为 0）。有连接时停止会被拒绝</summary>
         public int ActiveConnections { get; set; }
 
+        /// <summary>双写守卫是否已冻结写路径（源盘被系统联机 / 同签名盘同时在线）</summary>
+        public bool SourceGuardFaulted { get; set; }
+
+        /// <summary>冻结原因（已本地化）；未冻结时为空</summary>
+        public string SourceGuardMessage { get; set; } = string.Empty;
+
         // ===== 模式 / 策略（P0-PR2 读侧；写回 P3 未实现）=====
 
         /// <summary>本次会话的加速模式</summary>
@@ -116,6 +122,9 @@ namespace FlyDisk.Models
 
         /// <summary>已分配的非托管内存总量（字节）</summary>
         public long TotalCacheSize { get; set; }
+
+        /// <summary>L1 硬上限（字节）；0 = 不设上限，只按水位淘汰</summary>
+        public long L1MaxBytes { get; set; }
 
         /// <summary>已占用 4KB 插槽数</summary>
         public long UsedSlots { get; set; }

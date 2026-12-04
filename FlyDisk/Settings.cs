@@ -62,6 +62,8 @@ namespace FlyDisk
             Bind("settings.enableMemoryCache", chkEnableCache);
             Bind("settings.eviction", lblEviction);
             Bind("settings.stop", lblStop);
+            Bind("settings.l1Max", lblL1Max);
+            Bind("settings.l1NoCap", chkL1NoCap);
             Bind("settings.save", btnSave);
             Bind("settings.docs", btnDocs);
             Bind("settings.groupDisk", groupBoxDisk);
@@ -122,6 +124,9 @@ namespace FlyDisk
             _tips.SetToolTip(lblSsdConservative, Locale.T("settings.tip.ssdConservative"));
             _tips.SetToolTip(trackSsdConservative, Locale.T("settings.tip.ssdConservative"));
             _tips.SetToolTip(lblGhostFraction, Locale.T("settings.tip.ghostFraction"));
+            _tips.SetToolTip(lblL1Max, Locale.T("settings.tip.l1Max"));
+            _tips.SetToolTip(numL1Max, Locale.T("settings.tip.l1Max"));
+            _tips.SetToolTip(chkL1NoCap, Locale.T("settings.tip.l1Max"));
             _tips.SetToolTip(label2, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(txtListenAddress, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(lblListenPort, Locale.T("settings.tip.listenPort"));
@@ -153,6 +158,14 @@ namespace FlyDisk
 
             trackEviction.Value = evictionPercent;
             trackStop.Value = stopPercent;
+
+            // L1 硬上限：-1 = 按水位；0 = 自动 25%；正数 = 用户指定 GiB。
+            chkL1NoCap.Checked = _config.L1MaxBytes < 0;
+            decimal maxGiB = _config.L1MaxBytes > 0
+                ? (decimal)_config.L1MaxBytes / (1024m * 1024 * 1024)
+                : 0m;
+            numL1Max.Value = ClampDecimal(maxGiB, numL1Max.Minimum, numL1Max.Maximum);
+            numL1Max.Enabled = !chkL1NoCap.Checked;
 
             numEvictionWindow.Value = ClampDecimal(_config.EvictionWindowSeconds,
                 numEvictionWindow.Minimum, numEvictionWindow.Maximum);
@@ -196,6 +209,14 @@ namespace FlyDisk
         }
 
         private void trackSsdConservative_Scroll(object sender, EventArgs e) => UpdateValueLabels();
+
+        private void chkL1NoCap_CheckedChanged(object? sender, EventArgs e)
+        {
+            numL1Max.Enabled = !chkL1NoCap.Checked;
+            UpdateMemoryEstimate();
+        }
+
+        private void numL1Max_ValueChanged(object? sender, EventArgs e) => UpdateMemoryEstimate();
 
         private void chkCacheToggle_CheckedChanged(object sender, EventArgs e) => UpdateMemoryEstimate();
 
@@ -244,6 +265,11 @@ namespace FlyDisk
                     long total = (long)mem.TotalPhysicalBytes;
                     long used = (long)(mem.MemoryLoadPercent / 100.0 * total);
                     long headroom = (long)(trackEviction.Value / 100.0 * total) - used;
+                    long configured = chkL1NoCap.Checked
+                        ? -1
+                        : (long)Math.Round(numL1Max.Value * 1024m * 1024 * 1024);
+                    long l1Cap = CacheService.ResolveL1MaxBytes(configured, total);
+                    if (l1Cap > 0 && headroom > l1Cap) headroom = l1Cap;
                     if (headroom > 0)
                     {
                         l1Bytes = headroom / ServiceConstants.DefaultBlockSize * CacheService.MetadataBytesPerBlock;
@@ -337,6 +363,9 @@ namespace FlyDisk
             _config.EnableMemoryCache = chkEnableCache.Checked;
             _config.EvictionThreshold = trackEviction.Value / 100.0;
             _config.StopCachingThreshold = trackStop.Value / 100.0;
+            _config.L1MaxBytes = chkL1NoCap.Checked
+                ? -1
+                : (long)Math.Round(numL1Max.Value * 1024m * 1024 * 1024);
 
             _config.EvictionWindowSeconds = (int)numEvictionWindow.Value;
             _config.EvictionGraceSeconds = (int)numEvictionGrace.Value;

@@ -80,6 +80,9 @@ namespace FlyDisk.Engine
         private long _writeSectors;
         private long _inFlight;
         private volatile bool _closed;
+        // 双写守卫：源盘被系统联机 / 发现同签名盘同时在线时，由 TargetService 置上；
+        // 之后所有写命令都以 IOException 拒绝（库会翻成 SCSI Medium Error），读继续放行。
+        private string? _writeFault;
         private readonly object _lifecycleLock = new();
         private readonly ManualResetEventSlim _idle = new(true);
 
@@ -126,6 +129,22 @@ namespace FlyDisk.Engine
         public void Close()
         {
             lock (_lifecycleLock) _closed = true;
+        }
+
+        /// <summary>写是否已被双写守卫冻结（源盘被联机 / 同签名盘在线）。</summary>
+        public bool WritesBlocked => Volatile.Read(ref _writeFault) != null;
+
+        /// <summary>冻结原因（已本地化）；未冻结时为 null。</summary>
+        public string? WriteBlockMessage => Volatile.Read(ref _writeFault);
+
+        /// <summary>
+        /// 冻结写路径。**只置一次**：第一条原因保留下来，后续重复告警不覆盖现场。
+        /// 返回 false = 之前已经冻结过。
+        /// </summary>
+        public bool BlockWrites(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) message = Locale.T("engine.guard.writeBlocked");
+            return Interlocked.CompareExchange(ref _writeFault, message, null) == null;
         }
 
         private void EnterCommand()
@@ -339,6 +358,11 @@ namespace FlyDisk.Engine
             EnterCommand();
             try
             {
+                // 双写守卫：源盘可能已经被系统联机（同签名盘同时在线）。任何写都不能再下发，
+                // 否则卷会被两份页缓存/两个文件系统交叉覆盖，损坏级别远高于"写失败"。
+                string? writeFault = Volatile.Read(ref _writeFault);
+                if (writeFault != null) throw new IOException(writeFault);
+
                 int bytesPerSector = BytesPerSector;
                 if (data.Length == 0) return;
                 if (data.Length % bytesPerSector != 0)

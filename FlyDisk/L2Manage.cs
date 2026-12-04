@@ -710,8 +710,8 @@ namespace FlyDisk
                         ? entry.SectorsPerBlock
                         : BlockGeometry.PreferredMinSectorsFor(estimateSector);
                 long indexMemory = initialized && cache != null && cache.StoredSlots > 0
-                    ? (long)cache.StoredSlots * BlockGeometry.L2MetadataBytesPerBlock
-                    : snapshotSector > 0 ? ComputeIndexMemory(entry.MaxBytes, sectors, snapshotSector) : 0;
+                    ? EstimateStoredMemory(cache.StoredSlots, entry.DiskIdentity)
+                    : snapshotSector > 0 ? ComputeIndexMemory(entry.MaxBytes, sectors, snapshotSector, entry.DiskIdentity) : 0;
 
                 AddRowView(new Row
                 {
@@ -754,7 +754,7 @@ namespace FlyDisk
                         MaxBytes = cache.StoredSlots > 0 ? (long)cache.StoredSlots * storedBlock : DefaultMaxBytes,
                         SectorsPerBlock = sectors,
                         BytesPerSector = sectorSize,
-                        IndexMemoryBytes = (long)cache.StoredSlots * BlockGeometry.L2MetadataBytesPerBlock,
+                        IndexMemoryBytes = EstimateStoredMemory(cache.StoredSlots, identity),
                         CacheDirectory = cache.Directory,
                         ActualBytes = cache.TotalBytes,
                         Enabled = identity.Length > 0,
@@ -1245,12 +1245,28 @@ namespace FlyDisk
             else UpdateDetails();
         }
 
-        /// <summary>索引内存估算：槽数 × 每块开销（槽数 = 上限 ÷ 块字节）</summary>
-        private static long ComputeIndexMemory(long maxBytes, int sectorsPerBlock, int bytesPerSector)
+        /// <summary>该盘当前模式的 ghost 倍率；无条目/未知盘按较大值保守估算。</summary>
+        private double GhostFractionFor(string identity)
+        {
+            DiskModeConfig? entry = DiskModeConfig.Find(_config.DiskModes, identity);
+            if (entry == null) return Math.Max(_config.SsdCacheGhostFraction, 2.0);
+            return Math.Max(0.0, CachePolicy.For(entry, _config).SsdGhostFraction);
+        }
+
+        /// <summary>索引内存估算：槽数 ×（58 B 槽/主索引 + ghost 每条 40 B）。</summary>
+        private long ComputeIndexMemory(long maxBytes, int sectorsPerBlock, int bytesPerSector, string identity)
         {
             if (maxBytes <= 0 || sectorsPerBlock <= 0 || bytesPerSector <= 0) return 0;
             long blockBytes = (long)sectorsPerBlock * bytesPerSector;
-            return maxBytes / blockBytes * BlockGeometry.L2MetadataBytesPerBlock;
+            long slots = maxBytes / blockBytes;
+            return SsdCacheService.EstimateMemoryBytesFor(slots, GhostFractionFor(identity));
+        }
+
+        /// <summary>已存在容器的索引内存：槽数来自容器头，ghost 按当前模式倍率估。</summary>
+        private long EstimateStoredMemory(int storedSlots, string identity)
+        {
+            if (storedSlots <= 0) return 0;
+            return SsdCacheService.EstimateMemoryBytesFor(storedSlots, GhostFractionFor(identity));
         }
 
         private void UpdateIndexMemory(RowView view)
@@ -1258,7 +1274,7 @@ namespace FlyDisk
             Row row = view.Data;
             row.IndexMemoryBytes = row.Initialized
                 ? row.IndexMemoryBytes
-                : ComputeIndexMemory(row.MaxBytes, row.SectorsPerBlock, row.BytesPerSector);
+                : ComputeIndexMemory(row.MaxBytes, row.SectorsPerBlock, row.BytesPerSector, row.DiskIdentity);
             bool known = row.Initialized
                 ? row.IndexMemoryBytes > 0
                 : row.BytesPerSector > 0 && row.SectorsPerBlock > 0 && row.MaxBytes > 0;
@@ -1311,13 +1327,16 @@ namespace FlyDisk
 
             long totalMemory = 0;
             if (Engine.SystemMemory.TryRead(out MemoryStatus mem)) totalMemory = (long)mem.TotalPhysicalBytes;
-            int suggested = BlockGeometry.SuggestSectors(row.MaxBytes, row.BytesPerSector, totalMemory);
+            double ghost = GhostFractionFor(row.DiskIdentity);
+            int metadata = BlockGeometry.L2MetadataBytesPerBlock +
+                (int)Math.Round(ghost * SsdCacheService.GhostOverheadBytesPerEntry);
+            int suggested = BlockGeometry.SuggestSectors(row.MaxBytes, row.BytesPerSector, totalMemory, metadata);
             if (suggested <= 0) return;
 
             row.SectorsPerBlock = suggested;
             view.Sectors.Text = suggested.ToString(CultureInfo.CurrentCulture);
             view.LastValidSectors = view.Sectors.Text;
-            row.IndexMemoryBytes = ComputeIndexMemory(row.MaxBytes, suggested, row.BytesPerSector);
+            row.IndexMemoryBytes = ComputeIndexMemory(row.MaxBytes, suggested, row.BytesPerSector, row.DiskIdentity);
             view.Memory.Text = row.MaxBytes > 0 ? FormatBytes(row.IndexMemoryBytes) : "—";
             UpdateMemoryTotal();
         }

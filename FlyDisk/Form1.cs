@@ -1454,6 +1454,9 @@ namespace FlyDisk
             // 同一缓存卷上多块盘的 L2 上限要合起来算一次（逐盘检查看不到彼此）
             if (!ValidateL2SpaceForStart(picked)) return;
 
+            // W4：L2 元数据常驻内存预算（槽数组 + 主索引 + ghost）；极端配置在分配大数组前拒绝。
+            if (!ValidateL2MemoryForStart(picked)) return;
+
             // **脱机之前**先逐盘查占用：占用状态下脱机有概率失败（见 docs/启动前占用检查_设计与施工计划.md）。
             // 用户终止时任何盘都还没被脱机，系统状态一点没动。
             if (!ConfirmOccupancyBeforeStart(picked)) return;
@@ -1633,6 +1636,21 @@ namespace FlyDisk
             // 手动挂载模式下克隆盘检查发现问题时，由引擎抛已本地化的说明，这里写进主日志。
             engine.OnCloneDiskIssue += message => Log(message);
 
+            // 双写守卫：引擎已在后台冻结写路径；这里负责把“立即停止加速”明确告诉用户。
+            // 事件来自 2 秒守卫线程，必须切回 UI 线程再弹窗。
+            engine.OnSourceGuardFault += message =>
+            {
+                Log(message);
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (IsDisposed) return;
+                        Dialogs.Fail(this, Locale.T("dialog.sourceGuard"), message);
+                    }));
+                }
+            };
+
             return new Session { Disk = disk, Config = config, Engine = engine };
         }
 
@@ -1748,6 +1766,60 @@ namespace FlyDisk
             Dialogs.Notice(this, Locale.T("dialog.l2OverCapacity"),
                 Locale.T("main.msg.l2SpaceOvercommit", detail));
             return false;
+        }
+
+        /// <summary>
+        /// W4：按本次实际槽数估算 L2 元数据常驻内存（58 B/槽 + ghost 40 B/条），
+        /// 超过物理内存 10% 就拒绝启动并给出调整建议。读不到物理内存时不拦（由引擎侧兜底）。
+        /// </summary>
+        private bool ValidateL2MemoryForStart(IReadOnlyList<PhysicalDiskInfo> disks)
+        {
+            try
+            {
+                if (!SystemMemory.TryRead(out MemoryStatus mem) || mem.TotalPhysicalBytes == 0) return true;
+                long budget = (long)(mem.TotalPhysicalBytes * SsdCacheService.MemoryBudgetFraction);
+                if (budget <= 0) return true;
+
+                var over = new List<string>();
+                foreach (PhysicalDiskInfo disk in disks)
+                {
+                    if (!ResolveL2(disk, out string cacheDir, out long maxBytes, out int l2Sectors)) continue;
+
+                    BlockGeometry geometry = BlockGeometry.Clamped(disk.BytesPerSector, l2Sectors, disk.SizeBytes);
+                    int slots = SsdCacheService.ComputeSlotCount(cacheDir, maxBytes, geometry);
+                    double ghost = GhostFractionFor(disk);
+                    long estimate = SsdCacheService.EstimateMemoryBytesFor(slots, ghost);
+                    if (estimate <= budget) continue;
+
+                    over.Add(Locale.T("main.msg.l2MemoryOvercommitItem", DiskText.Full(disk),
+                        ServiceConstants.FormatBytes(estimate), ServiceConstants.FormatBytes(budget),
+                        slots));
+                }
+
+                if (over.Count == 0) return true;
+
+                string detail = string.Join(Environment.NewLine, over);
+                Log(Locale.T("main.log.l2MemoryOvercommit", detail));
+                Dialogs.Notice(this, Locale.T("dialog.l2MemoryOvercommit"),
+                    Locale.T("main.msg.l2MemoryOvercommit", detail));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log(Locale.T("main.log.l2PreflightFailed", ex.Message));
+                Dialogs.Fail(this, Locale.T("dialog.fail.l2Preflight"),
+                    Locale.T("main.msg.l2PreflightFailed", ex.Message));
+                return false;
+            }
+        }
+
+        /// <summary>该盘本次模式的 ghost 倍率；无模式条目时用安全模式配置值。未知盘取两者较大值。</summary>
+        private double GhostFractionFor(PhysicalDiskInfo disk)
+        {
+            string identity = PhysicalDiskHandle.DescribeIdentity(disk);
+            DiskModeConfig? entry = DiskModeConfig.Find(_config.DiskModes, identity);
+            if (entry == null) return _config.SsdCacheGhostFraction;
+            return CachePolicy.For(entry, _config).SsdGhostFraction;
         }
 
         /// <summary>启动前容量汇总的中间结果（按缓存卷）</summary>
@@ -2727,6 +2799,10 @@ namespace FlyDisk
 
             bool anyRunning = IsAnyTargetRunning;
             bool multiSession = _sessions.Count > 1;
+            bool sourceGuardFault = stats?.SourceGuardFaulted == true;
+            lblTargetStatus.ForeColor = sourceGuardFault
+                ? ThemeManager.Palette.DangerText
+                : ThemeManager.Palette.TextPrimary;
 
             // 校验要独占 L2 容器与源盘 ⇒ 目标运行中把入口置灰（弹出对话框前还会再兜一次）
             设置ToolStripMenuItem.Enabled = !anyRunning && !HasTargetWork;
@@ -2806,7 +2882,9 @@ namespace FlyDisk
             if (multiSession)
             {
                 // **多盘同时加速**：状态栏说清"几块在跑 / 一共几块"，主按钮一律是"全部停止"
-                lblTargetStatus.Text = Locale.T("main.status.multiRunning", RunningCount, SessionCount);
+                lblTargetStatus.Text = sourceGuardFault
+                    ? stats!.SourceGuardMessage
+                    : Locale.T("main.status.multiRunning", RunningCount, SessionCount);
                 btnStartStop.Text = Locale.T("main.button.stopAll", SessionCount);
                 return;
             }
@@ -2828,7 +2906,9 @@ namespace FlyDisk
                     0 => Locale.T("main.status.linkConnectPrompt"),
                     _ => Locale.T("main.status.linkUnknown")
                 };
-                lblTargetStatus.Text = Locale.T("main.status.iscsiListening", stats.ListenEndpoint, linkState);
+                lblTargetStatus.Text = sourceGuardFault
+                    ? stats.SourceGuardMessage
+                    : Locale.T("main.status.iscsiListening", stats.ListenEndpoint, linkState);
                 btnStartStop.Text = Locale.T("main.button.stop");
             }
             else

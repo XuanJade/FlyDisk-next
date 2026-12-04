@@ -107,6 +107,19 @@
   消息里引导用户到设置关闭「启用自动 iSCSI 登录」后重试并手动挂载。设置项 `DiskConfig.EnableAutoIscsiLogin`
   （默认开）关闭时 target 照常 listen、不做自动登录，由用户到「iSCSI 发起程序」手动连接；
   手动登录成功后由 `OnAuthorizationRequest` 触发同一套克隆盘检查（含一次自动联机尝试），问题写进主日志。
+- **源盘联机起步 / 克隆盘只读恢复（2026-12-04 修复）**：源盘启动时原本联机、刚被脱机后，`PhysicalDiskHandle.Open`
+  会立刻发 `IOCTL_DISK_UPDATE_PROPERTIES` 让 partmgr 丢掉"在线盘"旧属性，避免紧接着登录克隆盘时把克隆盘判成冗余路径。
+  克隆盘仍被置 `DISK_ATTRIBUTE_READ_ONLY` 时，`TryOnline(isClone:true)` 先用
+  `IOCTL_DISK_SET_DISK_ATTRIBUTES` 清掉只读位，再联机；**只对克隆盘做**，源盘绝不在这里改属性。
+- **运行期双写守卫（W3，2026-12-04 落地）**：本地会话启动后每 **2 秒**复核一次：
+  ① 用已有的独占句柄 `TryGetCurrentAttributes` 看源盘是否被系统重新联机；
+  ② 逐号 `Probe(logDetails:false)` 找同 `型号|序列号` 且在线的盘，**排除本会话克隆盘**。
+  命中即 `CachedPhysicalDisk.BlockWrites` 冻结写路径（`WriteSectors` 抛 `IOException`，库翻成 SCSI Medium Error），
+  **读仍放行**；只告警一次，不自动停服——由 UI 弹窗 + 状态栏红字要求用户立即停止。
+  同签名检查要等 `_cloneDiskNumbers` 已知（自动/手动登录检查完成后），避免把刚出现的克隆盘误判。
+  **启动口径不变**：`PhysicalDiskHandle.Open` 已在 `Start` 内自动把联机源盘脱机，脱机失败直接拒绝启动。
+  **手工测试限制**：源盘被 `dwShareMode=0` 独占时，磁盘管理点“联机”会报“另一个程序正在使用此文件”；
+  这是独占守卫在工作，不能用它复现 W3。W3 针对 Windows/partmgr 自行翻转属性的路径。
 - **多盘同时加速（2026-10-13 落地；路线 A：多实例）**：主界面「启动加速」的选盘框可**多选**，选几块就同时加速几块。
   口径（改动集中在 `Form1`，引擎只改一处必须改的）：
   - **一块盘 = 一个 `TargetService` 实例**（`Form1.Session`）：所有盘（**包括第一块**）都走同一个 `CreateSession`，
@@ -145,6 +158,11 @@
 - **水位**：`EvictionThreshold`（默认 0.8，超线触发淘汰）必须小于 `StopCachingThreshold`（默认 0.9，超线只透传不缓存）。
   两者由本次会话的 `CachePolicy` 提供：安全模式取 `config` 现值，极速模式固定 0.85 / 0.95（见 §2.7）。
   **Slab 归还系统**是水位能真回落的唯一办法（空闲链按 Slab 分组，整块空闲即 `NativeMemory.Free`）。
+- **L1 硬上限（W2，2026-12-04 落地）**：`DiskConfig.L1MaxBytes` —— **0 = 自动**（物理内存 25%，最低 256 MiB）、
+  **-1 = 不设上限**（只按水位）、正数 = 用户指定。`CacheService.ResolveL1MaxBytes` 算出生效值；
+  `AcquireSlot` 在“已分配 + 新 Slab > 上限”时先按 LRU 腾槽位，腾不出就**拒绝扩池**（`AllocateSlabLocked` 再守一道），
+  绝不因为水位没到就继续吃内存。统计快照有 `L1MaxBytes`，检查器详细页显示“L1 硬上限”，设置页可填 GiB 或勾“按水位（不限）”。
+  **口径**：上限约束的是**已分配 Slab 字节**（含空闲槽位），不是已缓存数据；`TotalCacheSize` 是同一口径。
 - **没有**「手动清空 / 归还 Slab」的入口；若将来要做，按「界面按钮 + 引擎方法」实现，不要恢复死代码。
 
 ### 2.3 L2（SSD 缓存）
@@ -205,6 +223,10 @@
   关闭时「确定」保存、「取消」不生效。
   目录统一为 `<卷根>\FlyDisk.Cache\<设备身份散列>\`，`SsdCacheService.DescribeAllL2Caches` 只扫
   `FlyDisk.Cache` 下的**一级子目录**（旧布局不再扫描）。
+- **L2 元数据内存守卫（W4，2026-12-04 落地）**：启动前按 **58 B/槽 + 40 B/ghost 条**估算常驻内存，
+  超过物理内存 **10%** 即拒绝启动（UI 预检给出逐盘原因与“调大块大小 / 降低上限”建议；引擎构造函数在分配大数组前再守一道，
+  抛 `L2MemoryBudgetException`）。ghost 条目数先按 long 算再夹到 int 安全范围；极端配置不会走到 `new long[1<<30]`。
+  「L2 管理」的索引内存与 5% 自动块大小规则也把 ghost 开销算进去，与守卫口径一致。
 - **旧布局不再支持、不再迁移**：`<卷根>\FlyDisk.Cache\cache.dat|index.bin` 是历史布局；
   `Program.Main` 在创建主窗口前扫描各固定卷，发现就弹窗询问是否删除——
   **「否」= 退出程序**；删除失败只报错、不拦启动（旧文件已不再被任何代码读取）。

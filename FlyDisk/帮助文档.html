@@ -631,6 +631,7 @@
     <li><strong>启用 L1 缓存</strong>：默认<strong>开启</strong>。关掉后不再用 L1 缓存，不影响 L2。</li>
     <li><strong>开始淘汰阈值（整机内存使用率）</strong>：默认 <code>80%</code>。系统内存使用率超过它时，开始淘汰冷块以释放内存。</li>
     <li><strong>停止缓存阈值（整机内存使用率）</strong>：默认 <code>90%</code>。若数据量过大无法及时淘汰，超过它时暂停接受新的缓存数据。需保持「淘汰 &lt; 停止」。</li>
+    <li><strong>L1 上限</strong>：L1 最多占用的内存。<code>0</code> = 自动取物理内存的 <code>25%</code>（最低 256 MiB）；也可填一个 GiB 值。勾选「按水位（不限）」则取消硬上限，只按上面两条水位淘汰。上限约束的是已分配的 Slab，调整后下次启动生效。</li>
     <li><strong>L2 摘要 + 「L2 管理」</strong>：这里只显示"已为几块盘配置 L2、合计上限"，具体的 L2 所在卷与上限在「L2 管理」里按盘维护（见下）。</li>
     <li><strong>「模式管理」</strong>：与 L2 管理并排，按盘选择安全 / 极速；它有自己的「确定」，点确定后立即生效并保存，不随设置窗口的「取消」回滚。</li>
     <li><strong>预计额外内存</strong>：除了缓存占用的部分外，为了加速所必须的内存占用。调整参数时请避免这个数字占用你的太多内存。由于实际使用时缓存会动态变化等，计算结果仅供参考。</li>
@@ -656,6 +657,7 @@
     <li><strong>启用</strong>：临时关闭这块盘的 L2（只跑 L1）。缓存文件会保留；若账本仍有效，下次启动这块盘时会先询问（继续会把它标记为待校验）；已经失效的账本不会再提示。重新启用时可能需要校验。</li>
     <li><strong>已初始化</strong>（缓存文件已建立）的行，<strong>要加速的盘</strong>与 <strong>L2 所在卷</strong>会显示为文字、不能修改；需要改的话先「清空缓存内容」或删除该行。</li>
     <li><strong>状态</strong>：指示出这个 L2 缓存文件是否能够正常运行；「待校验」表示账本已失效，下次启用需要校验。</li>
+    <li><strong>索引内存预算</strong>：启动前会按“槽数 × 58 B + ghost × 40 B”估算常驻内存；超过物理内存的 10% 会拒绝启动，并提示你把块大小调大或降低 L2 上限。这是为了避免极端配置在启动时分配几十 GB 数组。</li>
 <li><strong>新建</strong>：末尾加一行空行，从下拉里选盘、选 L2 所在卷、填上限。</li>
     <li><strong>删除</strong>：移除这一行<strong>并删除它的缓存文件</strong>，释放硬盘空间。</li>
     <li><strong>清空缓存内容</strong>：保留配置，只删缓存内容，实占归 0；下次加速会自动重建。</li>
@@ -711,6 +713,7 @@
 </ul>
 
 <div class="note">联机后，这块盘就<strong>脱离本程序控制</strong>了，可能被其他程序写入。如果你启用了 L2 缓存，<strong>下次启动加速需要强制校验 L2</strong>（可能花一两分钟）。程序会给出这条提醒。</div>
+<div class="note"><strong>运行中双写守卫：</strong>加速期间如果源盘被系统重新联机，或出现另一块同型号/序列号且在线的盘，程序会立即<strong>冻结所有新写入</strong>并弹窗/红字告警——此时读还能继续，但请按提示尽快停止加速。正常的 iSCSI 克隆盘不会误报。</div>
 
 <h2 id="occupy-zh">占用查询</h2>
 
@@ -1092,6 +1095,7 @@
     <li><strong>Enable L1 cache</strong>: <strong>on</strong> by default. Turning it off stops using the L1 cache; it does not affect L2.</li>
     <li><strong>Eviction start threshold (overall system memory usage)</strong>: default <code>80%</code>. When system memory usage exceeds it, cold blocks start being evicted to free memory.</li>
     <li><strong>Stop caching threshold (overall system memory usage)</strong>: default <code>90%</code>. If too much data cannot be evicted in time and usage exceeds it, new cache data stops being accepted. Keep "eviction &lt; stop".</li>
+    <li><strong>L1 limit</strong>: maximum memory L1 may use. <code>0</code> = automatic 25% of physical RAM (minimum 256 MiB), or enter a GiB value. Tick "Watermark only (no cap)" to remove the hard cap and rely on the two watermarks above. The cap applies to allocated Slabs and takes effect on the next start.</li>
     <li><strong>L2 summary + "L2 Management"</strong>: only shows how many disks have L2 configured and their total limit; per-disk volumes and limits are maintained in "L2 Management" (see below).</li>
     <li><strong>"Mode Management"</strong>: next to L2 Management; choose Safe / Speed per disk. It has its own "OK" which applies and saves immediately; cancelling Settings does not roll it back.</li>
     <li><strong>Estimated extra memory</strong>: memory required for acceleration in addition to the cache itself. Avoid letting this number take too much of your RAM; actual cache usage changes dynamically, so the result is only an estimate.</li>
@@ -1116,6 +1120,7 @@
     <li><strong>On</strong>: temporarily turn L2 off for this disk (L1 only). The cache file is kept; if the ledger is still valid, starting this disk asks first (continuing marks it as needing verification), while an already-invalid ledger is not prompted again. Re-enabling may require verification.</li>
     <li>Once a cache is <strong>initialized</strong> (the cache file has been created), <strong>Disk to accelerate</strong> and <strong>L2 volume</strong> are shown as plain text and cannot be changed; to change them, clear the cache content first or delete the row.</li>
     <li><strong>Status</strong>: indicates whether this L2 cache file can work normally; "Needs verification" means the ledger is already invalid and must be verified before L2 is enabled again.</li>
+    <li><strong>Index memory budget</strong>: before startup the program estimates resident memory as "slots × 58 B + ghost × 40 B"; above 10% of physical RAM it refuses to start and suggests a larger block size or a lower L2 limit. This prevents extreme configurations from allocating tens of GB of arrays at startup.</li>
     <li><strong>New</strong>: appends an empty row; choose a disk, an L2 volume and a limit.</li>
     <li><strong>Delete</strong>: removes this row <strong>and deletes its cache file</strong>, freeing disk space.</li>
     <li><strong>Clear cache content</strong>: keeps the configuration, deletes only the cached content, and resets "Used" to 0; it is rebuilt on the next acceleration.</li>
@@ -1170,6 +1175,7 @@
 </ul>
 
 <div class="note">Once online, the disk <strong>leaves this program's control</strong> and may be written by other programs. If you have L2 enabled, <strong>the next start of acceleration will force an L2 verification</strong> (may take a minute or two). The program gives you this reminder.</div>
+<div class="note"><strong>Runtime dual-write guard:</strong> while accelerating, if Windows brings the source disk back online, or another disk with the same model/serial is online, the program immediately <strong>freezes all new writes</strong> and shows a dialog/red warning. Reads can continue, but stop acceleration as soon as possible. A normal iSCSI clone does not trigger a false alarm.</div>
 
 <h2 id="occupy-en">Disk Usage (Handle Check)</h2>
 

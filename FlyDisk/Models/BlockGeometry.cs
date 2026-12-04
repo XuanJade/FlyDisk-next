@@ -154,7 +154,8 @@ namespace FlyDisk.Models
         /// 结果落在 [MinSectorsFor, MaxSectorsFor] 内，且优先取 2 的幂（避免用户面对一个不断变化的复杂数字）。
         /// 内存或容量未知时返回最小值（等于不放大）。
         /// </summary>
-        public static int SuggestSectors(long maxBytes, int bytesPerSector, long totalMemoryBytes)
+        public static int SuggestSectors(long maxBytes, int bytesPerSector, long totalMemoryBytes,
+            int metadataBytesPerBlock = L2MetadataBytesPerBlock)
         {
             if (!IsValidSector(bytesPerSector)) return 0;
 
@@ -166,7 +167,8 @@ namespace FlyDisk.Models
             if (budget <= 0) return min;
 
             // 所需块字节 ≥ maxBytes × 58 B / 预算
-            double requiredBytes = (double)maxBytes * L2MetadataBytesPerBlock / budget;
+            int perBlock = Math.Max(1, metadataBytesPerBlock);
+            double requiredBytes = (double)maxBytes * perBlock / budget;
             long requiredSectors = (long)Math.Ceiling(requiredBytes / bytesPerSector);
 
             int value = min;

@@ -492,6 +492,10 @@ namespace FlyDisk
                 sb.AppendLine(StatText.Line(Locale.T("insp.f.watermark"),
                     Locale.T("insp.v.watermarksL1", s.EvictionThreshold.ToString("P0", CultureInfo.CurrentCulture),
                         s.StopCachingThreshold.ToString("P0", CultureInfo.CurrentCulture))));
+                sb.AppendLine(StatText.Line(Locale.T("insp.f.l1Limit"),
+                    s.L1MaxBytes > 0
+                        ? Locale.T("insp.v.l1Limit", StatText.CapText(s.L1MaxBytes), StatText.CapText(s.TotalCacheSize))
+                        : Locale.T("insp.w.watermarkOnly")));
                 sb.AppendLine(StatText.Line(Locale.T("insp.f.evictionState"), StatText.L1State(s)));
                 sb.AppendLine(StatText.Line(Locale.T("insp.f.hit"),
                     Locale.T("insp.v.hits", StatText.Num(s.L1HitBlocksTotal), StatText.Num(s.L1MissBlocksTotal),

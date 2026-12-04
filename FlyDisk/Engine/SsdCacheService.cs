@@ -119,6 +119,8 @@ namespace FlyDisk.Engine
         // 槽数上限只为避免 int 溢出与"根本分配不出来"的数组（1<<30 槽），**不是容量策略**；
         // 「较大 ⇒ 启动警告 / 过大 ⇒ 拒绝启动」这两档阈值另行设计（见 TODO「L2 容量上限改为槽位数上限」）。
         private const int MAX_SLOT_COUNT = 1 << 30;
+        /// <summary>ghost 条目数硬上限（与 slot 上限同量级，防止 4× ghost 把 int 溢出）。</summary>
+        private const int MAX_GHOST_COUNT = 1 << 30;
         // 为**缓存盘**保留的最小空闲空间（1 GiB）。SSD 快满时读写速度**可能明显变慢**，留一段空闲是保证
         // 加速运行流畅的必要条件，也顺带避免卷被缓存容器填满。UI 在"夹取警告"里会说明这一点。
         private const long MIN_KEEP_FREE_BYTES = 1L * 1024 * 1024 * 1024;
@@ -136,6 +138,27 @@ namespace FlyDisk.Engine
         /// 与 <see cref="BlockGeometry.L2MetadataBytesPerBlock"/> 同源（后者供 UI 的 5% 自动规则使用）。
         /// </summary>
         public const int MetadataBytesPerBlock = BlockGeometry.L2MetadataBytesPerBlock;
+
+        /// <summary>
+        /// ghost 每条的额外常驻内存估算（字节）：HashSet 节点 + 环里的 8 B 块号。
+        /// 58 B/块只覆盖槽数组与主索引，**不含 ghost**；W4 的启动内存守卫必须把它算进去。
+        /// </summary>
+        public const int GhostOverheadBytesPerEntry = 40;
+
+        /// <summary>L2 索引常驻内存预算：物理内存的 10%。超过即拒绝启动，避免构造 ~25 GB 数组。</summary>
+        public const double MemoryBudgetFraction = 0.10;
+
+        /// <summary>估算 L2 常驻元数据内存（字节）；<paramref name="slotCount"/> / <paramref name="ghostCount"/> 都用 long 防溢出。</summary>
+        public static long EstimateMemoryBytes(long slotCount, long ghostCount)
+            => Math.Max(0, slotCount) * MetadataBytesPerBlock +
+               Math.Max(0, ghostCount) * GhostOverheadBytesPerEntry;
+
+        /// <summary>按 ghost 倍率估算；ghost 条目数上限同样先夹到 int 安全范围。</summary>
+        public static long EstimateMemoryBytesFor(long slotCount, double ghostFraction)
+        {
+            long ghost = (long)Math.Ceiling(Math.Max(0, slotCount) * Math.Max(0, ghostFraction));
+            return EstimateMemoryBytes(slotCount, Math.Min(ghost, MAX_GHOST_COUNT));
+        }
 
         private const string ContainerFileName = "cache.dat";
         private const string IndexFileName = "index.bin";
@@ -269,7 +292,25 @@ namespace FlyDisk.Engine
                         $"SSD 二级缓存：ghost 倍率越界已夹取 {policy.SsdGhostFraction} → {ghostFraction}");
                 }
                 _mLimit = Math.Max(1, _slotCount);          // S 删掉后整条环都归 M
-                _ghostLimit = (int)(_mLimit * ghostFraction);
+                // ghost 条目数先按 long 算再夹到 int 安全范围：1<<30 槽 × 4 倍会溢出 int。
+                long ghostCount = (long)Math.Ceiling((double)_mLimit * ghostFraction);
+                _ghostLimit = (int)Math.Clamp(ghostCount, 0, MAX_GHOST_COUNT);
+
+                // W4：在分配任何大数组之前按“槽数组 + 主索引 + ghost”估常驻内存。
+                // 超过物理内存的 10% 直接拒绝启动——极端配置（例如 1<<30 槽）会在这里被挡住，
+                // 而不是等到 new long[_slotCount] 时 OOM / 长时间 GC。
+                long estimatedMemory = EstimateMemoryBytes(_slotCount, _ghostLimit);
+                if (SystemMemory.TryRead(out MemoryStatus mem))
+                {
+                    long budget = (long)(mem.TotalPhysicalBytes * MemoryBudgetFraction);
+                    if (budget > 0 && estimatedMemory > budget)
+                    {
+                        throw new L2MemoryBudgetException(Locale.T("engine.l2.memoryBudget",
+                            ServiceConstants.FormatBytes(estimatedMemory),
+                            ServiceConstants.FormatBytes(budget),
+                            _slotCount));
+                    }
+                }
 
                 // 保守线（占用率）→ 保留量：占用 80% 与可用 20% 是同一个约束的两种说法。
                 // 夹到 [0.50, 0.99]：低于 50% 会让 L2 几乎一直保守（学不动），等于 1.0 则退化成"永不保守"。
@@ -2115,6 +2156,15 @@ namespace FlyDisk.Engine
     public sealed class L2LedgerUnusableException : Exception
     {
         public L2LedgerUnusableException(string message) : base(message) { }
+    }
+
+    /// <summary>
+    /// L2 元数据常驻内存估算超过物理内存预算（W4）。构造大数组之前抛出，避免 OOM。
+    /// 与“账本不可用”区分：账本本身可能没问题，只是这次配置太大。
+    /// </summary>
+    public sealed class L2MemoryBudgetException : Exception
+    {
+        public L2MemoryBudgetException(string message) : base(message) { }
     }
 
     /// <summary>

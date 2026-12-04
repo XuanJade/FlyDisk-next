@@ -56,6 +56,9 @@ namespace FlyDisk
             btnDocs = new Button();
             lblEvictionVal = new Label();
             lblStopVal = new Label();
+            lblL1Max = new Label();
+            numL1Max = new NumericUpDown();
+            chkL1NoCap = new CheckBox();
             groupBoxCache = new GroupBox();
             groupBoxSsd = new GroupBox();
             lblL2Summary = new Label();
@@ -88,6 +91,7 @@ namespace FlyDisk
             txtRemoteAddress = new TextBox();
             ((System.ComponentModel.ISupportInitialize)trackEviction).BeginInit();
             ((System.ComponentModel.ISupportInitialize)trackStop).BeginInit();
+            ((System.ComponentModel.ISupportInitialize)numL1Max).BeginInit();
             ((System.ComponentModel.ISupportInitialize)numListenPort).BeginInit();
             ((System.ComponentModel.ISupportInitialize)numEvictionWindow).BeginInit();
             ((System.ComponentModel.ISupportInitialize)numEvictionGrace).BeginInit();
@@ -184,6 +188,39 @@ namespace FlyDisk
             lblStopVal.Size = new Size(32, 17);
             lblStopVal.TabIndex = 6;
             lblStopVal.Text = "90%";
+            //
+            // lblL1Max
+            //
+            lblL1Max.AutoSize = true;
+            lblL1Max.Location = new Point(20, 222);
+            lblL1Max.Name = "lblL1Max";
+            lblL1Max.Size = new Size(106, 17);
+            lblL1Max.TabIndex = 7;
+            lblL1Max.Text = "L1 上限 (GiB):";
+            //
+            // numL1Max
+            //
+            numL1Max.DecimalPlaces = 1;
+            numL1Max.Increment = new decimal(new int[] { 1, 0, 0, 0 });
+            numL1Max.Location = new Point(150, 219);
+            numL1Max.Maximum = new decimal(new int[] { 1024, 0, 0, 0 });
+            numL1Max.Minimum = new decimal(new int[] { 0, 0, 0, 0 });
+            numL1Max.Name = "numL1Max";
+            numL1Max.Size = new Size(90, 23);
+            numL1Max.TabIndex = 8;
+            numL1Max.Value = new decimal(new int[] { 0, 0, 0, 0 });
+            numL1Max.ValueChanged += numL1Max_ValueChanged;
+            //
+            // chkL1NoCap
+            //
+            chkL1NoCap.AutoSize = true;
+            chkL1NoCap.Location = new Point(250, 220);
+            chkL1NoCap.Name = "chkL1NoCap";
+            chkL1NoCap.Size = new Size(110, 21);
+            chkL1NoCap.TabIndex = 9;
+            chkL1NoCap.Text = "按水位（不限）";
+            chkL1NoCap.UseVisualStyleBackColor = true;
+            chkL1NoCap.CheckedChanged += chkL1NoCap_CheckedChanged;
             // 
             // groupBoxCache
             groupBoxCache.Controls.Add(chkEnableCache);
@@ -193,9 +230,12 @@ namespace FlyDisk
             groupBoxCache.Controls.Add(lblStop);
             groupBoxCache.Controls.Add(lblStopVal);
             groupBoxCache.Controls.Add(trackStop);
+            groupBoxCache.Controls.Add(lblL1Max);
+            groupBoxCache.Controls.Add(numL1Max);
+            groupBoxCache.Controls.Add(chkL1NoCap);
             groupBoxCache.Location = new Point(20, 20);
             groupBoxCache.Name = "groupBoxCache";
-            groupBoxCache.Size = new Size(400, 220);
+            groupBoxCache.Size = new Size(400, 255);
             groupBoxCache.TabIndex = 0;
             groupBoxCache.TabStop = false;
             groupBoxCache.Text = "内存缓存（L1）";
@@ -204,7 +244,7 @@ namespace FlyDisk
             groupBoxSsd.Controls.Add(lblL2Summary);
             groupBoxSsd.Controls.Add(btnL2Manage);
             groupBoxSsd.Controls.Add(btnModeManage);
-            groupBoxSsd.Location = new Point(20, 250);
+            groupBoxSsd.Location = new Point(20, 285);
             groupBoxSsd.Name = "groupBoxSsd";
             groupBoxSsd.Size = new Size(400, 110);
             groupBoxSsd.TabIndex = 1;
@@ -241,7 +281,7 @@ namespace FlyDisk
             // lblMemEstimate
             lblMemEstimate.AutoSize = false;
             lblMemEstimate.ForeColor = SystemColors.GrayText;
-            lblMemEstimate.Location = new Point(20, 370);
+            lblMemEstimate.Location = new Point(20, 405);
             lblMemEstimate.Name = "lblMemEstimate";
             lblMemEstimate.Size = new Size(400, 44);
             lblMemEstimate.TabIndex = 2;
@@ -512,6 +552,7 @@ namespace FlyDisk
             Load += Settings_Load;
             ((System.ComponentModel.ISupportInitialize)trackEviction).EndInit();
             ((System.ComponentModel.ISupportInitialize)trackStop).EndInit();
+            ((System.ComponentModel.ISupportInitialize)numL1Max).EndInit();
             ((System.ComponentModel.ISupportInitialize)numListenPort).EndInit();
             ((System.ComponentModel.ISupportInitialize)numEvictionWindow).EndInit();
             ((System.ComponentModel.ISupportInitialize)numEvictionGrace).EndInit();
@@ -547,6 +588,9 @@ namespace FlyDisk
         private Button btnDocs;
         private Label lblEvictionVal;
         private Label lblStopVal;
+        private Label lblL1Max;
+        private NumericUpDown numL1Max;
+        private CheckBox chkL1NoCap;
         private GroupBox groupBoxCache;
         private GroupBox groupBoxSsd;
         private Label lblL2Summary;

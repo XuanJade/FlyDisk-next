@@ -188,6 +188,13 @@ namespace FlyDisk.Models
         /// <summary>停止缓存的系统内存占用比例（越过该水位后不再接纳新数据）</summary>
         public double StopCachingThreshold { get; set; } = 0.9;
 
+        /// <summary>
+        /// L1 的**硬上限**（字节）。**0 = 自动**（物理内存的 25%，最低 256 MiB）；
+        /// **-1 = 不设硬上限**，只按 <see cref="EvictionThreshold"/> / <see cref="StopCachingThreshold"/> 水位；
+        /// 正数 = 用户指定的上限。旧配置没有该字段 ⇒ 0 ⇒ 自动 25%，避免 L1 一路吃到系统内存 90%。
+        /// </summary>
+        public long L1MaxBytes { get; set; }
+
         /// <summary>淘汰时间轮窗口（秒）：超过该窗口未被命中的块归入"冷尾"，优先被淘汰</summary>
         public int EvictionWindowSeconds { get; set; } = 3600;
 

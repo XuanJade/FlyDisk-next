@@ -94,6 +94,18 @@ namespace FlyDisk.Engine
         /// </summary>
         public event Action<string>? OnCloneDiskIssue;
 
+        /// <summary>
+        /// 运行期双写守卫触发（源盘被系统联机 / 同签名盘同时在线）时抛已本地化的说明。
+        /// **写路径已经被冻结**；UI 收到后必须把"立即停止加速"明确告诉用户。
+        /// </summary>
+        public event Action<string>? OnSourceGuardFault;
+
+        private System.Threading.Timer? _sourceGuardTimer;
+        private volatile bool _sourceGuardEnabled;
+
+        /// <summary>源盘属性 / 同签名盘复核周期；2 秒 ≤ 清单要求的 5 秒。</summary>
+        private const int SourceGuardIntervalMs = 2000;
+
         private ISCSITarget? _target;
         private ISCSIServer? _server;
         private readonly object _lifecycleLock = new();
@@ -260,7 +272,9 @@ namespace FlyDisk.Engine
                                             $"扇区 {target.BytesPerSector} B × {geometry.SectorsPerBlock} = {geometry.BlockSize} B/块" +
                                             $"（Slab {geometry.SlabBytes / 1024} KiB / {geometry.SlotsPerSlab} 槽）");
 
-                return RunWithSource(device, device.ToBlockSourceInfo(allowOnlineLedger));
+                EngineResult result = RunWithSource(device, device.ToBlockSourceInfo(allowOnlineLedger));
+                if (result.Ok) StartSourceGuard();
+                return result;
             }
             catch (IscsiCloneCheckException)
             {
@@ -631,6 +645,9 @@ namespace FlyDisk.Engine
             // ⓪ 自动挂载会话由调用方在进入 StopCore 之前摘除：
             //    StopRunningCore 会按 0s / 0.5s / 1s 重试 3 次，StopForShutdownCore 只试一次。
 
+            // ⓪ 先停运行期守卫，避免它在收尾时读到已释放的句柄 / 克隆盘清单。
+            StopSourceGuard();
+
             // ① 先停 target：不再接受新命令、断开会话
             try
             {
@@ -929,6 +946,8 @@ namespace FlyDisk.Engine
                 BlockSizeBytes = _geometry?.BlockSize ?? 0,
                 SlabBytes = _geometry?.SlabBytes ?? 0,
                 DeviceWasOffline = info != null && !info.WasOnline,
+                SourceGuardFaulted = _disk?.WritesBlocked ?? false,
+                SourceGuardMessage = _disk?.WriteBlockMessage ?? string.Empty,
                 ActiveConnections = IsRunning ? GetActiveConnectionCount() : 0,
                 Mode = _config.RuntimePolicy?.Mode ?? CacheMode.Safe,
                 WriteStrategy = _config.RuntimePolicy?.Write ?? WritePolicy.WriteThrough,
@@ -993,6 +1012,110 @@ namespace FlyDisk.Engine
             catch (Exception ex)
             {
                 LogService.DebugFile($"源盘属性复核失败：{ex.Message}");
+            }
+        }
+
+        #endregion
+
+        #region 双写守卫（W3）
+
+        /// <summary>写路径是否已冻结（只对本地源盘；远程形态没有本地双写问题）。</summary>
+        public bool SourceGuardFaulted => _disk?.WritesBlocked ?? false;
+
+        /// <summary>冻结原因（已本地化）；未冻结时为 null。</summary>
+        public string? SourceGuardMessage => _disk?.WriteBlockMessage;
+
+        private void StartSourceGuard()
+        {
+            if (_device == null) return;   // 远程形态没有本地源盘
+            StopSourceGuard();
+            _sourceGuardEnabled = true;
+            _sourceGuardTimer = new System.Threading.Timer(_ => CheckSourceGuard(), null,
+                SourceGuardIntervalMs, SourceGuardIntervalMs);
+        }
+
+        private void StopSourceGuard()
+        {
+            _sourceGuardEnabled = false;
+            System.Threading.Timer? timer = Interlocked.Exchange(ref _sourceGuardTimer, null);
+            timer?.Dispose();
+        }
+
+        /// <summary>
+        /// 运行期每 2 秒复核一次双写条件：
+        /// ① 源盘是否被系统重新联机（本程序已独占，只能走我们的句柄看）；
+        /// ② 是否出现**另一块**同“型号|序列号”且 online 的盘（排除本会话克隆盘）。
+        /// 一旦命中只冻结写，不自动停服——停服要等用户在 UI 拍板；
+        /// 读继续放行，避免只读程序被误伤。
+        ///
+        /// 同签名检查要等 <see cref="_cloneDiskNumbers"/> 已知（自动登录 / 手动登录检查完成后），
+        /// 否则刚出现的克隆盘会被误判为“另一块同签名盘”。
+        /// </summary>
+        private void CheckSourceGuard()
+        {
+            try
+            {
+                if (!_sourceGuardEnabled) return;
+                CachedPhysicalDisk? disk = _disk;
+                PhysicalDiskHandle? device = _device;
+                if (disk == null || device == null || disk.WritesBlocked || !IsRunning) return;
+
+                // ① 源盘仍必须脱机。读不到属性就跳过这一拍；下一拍再试，绝不据此误冻结。
+                if (device.TryGetCurrentAttributes(out bool sourceOffline, out _) && !sourceOffline)
+                {
+                    FaultSourceGuard(Locale.T("engine.guard.sourceOnline"));
+                    return;
+                }
+
+                // ② 同签名在线盘。克隆盘本身是预期的在线副本，必须排除。
+                if (_cloneDiskNumbers.Count == 0) return;
+                string identity = _diskIdentity ?? string.Empty;
+                if (identity.Length == 0) return;
+
+                foreach (int diskNumber in ScanProbedDiskNumbers())
+                {
+                    if (diskNumber == device.DiskNumber) continue;
+                    if (_cloneDiskNumbers.Contains(diskNumber)) continue;
+
+                    try
+                    {
+                        PhysicalDiskInfo other = PhysicalDiskHandle.Probe(diskNumber, logDetails: false);
+                        if (!other.IsOnline) continue;
+                        if (!string.Equals(PhysicalDiskHandle.DescribeIdentity(other), identity,
+                                StringComparison.Ordinal)) continue;
+
+                        FaultSourceGuard(Locale.T("engine.guard.sameSignature", diskNumber));
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        // 单块盘探不到（刚拔出 / 正被别的程序独占）不能当成同签名在线。
+                        LogService.DebugFile($"双写守卫：探测磁盘 {diskNumber} 失败（{ex.GetType().Name}）：{ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // Timer 回调逸出的异常会终结进程 ⇒ 必须在这里兜住
+                LogService.DebugFile($"双写守卫复核异常：{ex.Message}");
+            }
+        }
+
+        /// <summary>冻结写路径并通知 UI；只告警一次，之后由用户决定何时停止。</summary>
+        private void FaultSourceGuard(string message)
+        {
+            CachedPhysicalDisk? disk = _disk;
+            if (disk == null || !disk.BlockWrites(message)) return;
+
+            StopSourceGuard();
+            LogService.DebugFile($"双写守卫：{message}");
+            try
+            {
+                OnSourceGuardFault?.Invoke(message);
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"双写守卫通知 UI 失败：{ex.Message}");
             }
         }
 
@@ -1166,7 +1289,7 @@ namespace FlyDisk.Engine
             {
                 try
                 {
-                    PhysicalDiskHandle.Probe(n);
+                    PhysicalDiskHandle.Probe(n, logDetails: false);
                     numbers.Add(n);
                 }
                 catch

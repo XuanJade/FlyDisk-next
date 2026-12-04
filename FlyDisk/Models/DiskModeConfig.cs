@@ -151,6 +151,12 @@ namespace FlyDisk.Models
         /// <summary>写回窗口（毫秒）；安全模式为 0（不适用）。</summary>
         public int DeferredWindowMs { get; init; }
 
+        /// <summary>
+        /// L1 硬上限（字节，原样来自配置）：0 = 自动 25% 物理内存，-1 = 不设硬上限，正数 = 用户指定。
+        /// 实际生效值由 <c>CacheService.ResolveL1MaxBytes</c> 结合物理内存算出。
+        /// </summary>
+        public long L1MaxBytes { get; init; }
+
         /// <summary>L1 开始淘汰的系统内存占用比例。</summary>
         public double EvictionThreshold { get; init; }
 
@@ -193,6 +199,7 @@ namespace FlyDisk.Models
             Write = WritePolicy.WriteThrough,
             JournalEnabled = false,
             DeferredWindowMs = 0,
+            L1MaxBytes = config.L1MaxBytes,
             EvictionThreshold = config.EvictionThreshold,
             StopCachingThreshold = config.StopCachingThreshold,
             SsdConservativeThreshold = config.SsdConservativeThreshold,
@@ -216,6 +223,7 @@ namespace FlyDisk.Models
                 Write = WritePolicy.Deferred,
                 JournalEnabled = entry.JournalEnabled && config.EnableSsdCache,
                 DeferredWindowMs = Math.Clamp(requested, MinDeferredWindowMs, MaxDeferredWindowMs),
+                L1MaxBytes = config.L1MaxBytes,
                 EvictionThreshold = 0.85,
                 StopCachingThreshold = 0.95,
                 SsdConservativeThreshold = 0.95,
