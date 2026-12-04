@@ -26,6 +26,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using FlyDisk.Engine;
+using FlyDisk.Engine.HandleScan;
 using FlyDisk.Localization;
 using FlyDisk.Models;
 using FlyDisk.Theming;
@@ -2552,6 +2553,12 @@ namespace FlyDisk
         /// <summary>整套重试前等多久（毫秒）：既让刚建立的 iSCSI 会话稳定下来，也让系统把设备栈收拾干净</summary>
         private const int CloneRetryDelayMs = 1000;
 
+        /// <summary>
+        /// <c>ISDSC_DEVICE_BUSY_ON_SESSION</c>：Windows 拒绝登出，因为这块设备上还有程序打开着文件。
+        /// 这是 Windows 的保护，不是 iSCSI 会话坏了；遇到它才值得去扫“到底是谁占着”。
+        /// </summary>
+        private const uint IscsiDeviceBusyOnSession = 0xEFFF0040;
+
         /// <summary>停止加速最多试几次（每次之间等 <see cref="CloneRetryDelayMs"/>）</summary>
         private const int CloneRetryStopAttempts = 3;
 
@@ -2692,9 +2699,21 @@ namespace FlyDisk
         private async Task<bool> HandleStopFailureAsync(Session session, EngineResult failed, bool remoteSession)
         {
             string reason = DescribeStopFailure(failed);
+
+            // 0xEFFF0040 = Windows 说"设备还在使用"。先扫一次是谁打开着克隆盘上的文件：
+            // 进程名既写诊断日志，也塞进分支框，用户不用再点「检查占用」猜。
+            string holders = string.Empty;
+            if (failed.FailureKind == StopFailureKind.InitiatorLogoutFailed &&
+                failed.LogoutRc == IscsiDeviceBusyOnSession)
+            {
+                Log(Locale.T("main.log.stopOccupancyScan"));
+                holders = await DescribeCloneOccupantsAsync(session);
+            }
+
             string head = session.Disk == null || remoteSession
                 ? Locale.T("stop.branch.remoteTarget", reason)
                 : Dialogs.DiskLine(DiskText.Full(session.Disk, forceOffline: true), reason);
+            if (holders.Length > 0) head += "\r\n" + holders;
 
             int choice = Dialogs.Choose(this, Locale.T("stop.branch.title"),
                 Dialogs.Body(head, Locale.T("stop.branch.options"), Locale.T("stop.branch.choose")),
@@ -2738,11 +2757,71 @@ namespace FlyDisk
             return true;
         }
 
+        /// <summary>
+        /// 停止失败（设备忙）时扫一次克隆盘：把"谁打开着这块盘上的文件"写进诊断日志，
+        /// 并把最多 3 个进程名交给分支框。3 秒拿不到就放弃，绝不拖住停止失败的提示。
+        ///
+        /// 只做诊断：不关任何进程、不改任何系统状态——真正让盘"空出来"只能由用户关程序。
+        /// </summary>
+        private async Task<string> DescribeCloneOccupantsAsync(Session session)
+        {
+            int cloneDisk = session.Engine.CloneDiskNumbers.Count > 0
+                ? session.Engine.CloneDiskNumbers[0]
+                : -1;
+            if (cloneDisk < 0) return string.Empty;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            OccupancyScanResult? scan = null;
+            try
+            {
+                scan = await Task.Run(() => VolumeOccupancy.Scan(cloneDisk, null, cts.Token), cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                LogService.DebugFile($"停止占用诊断：扫描磁盘 {cloneDisk} 超时（3 秒）");
+                return string.Empty;
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"停止占用诊断：扫描磁盘 {cloneDisk} 失败（{ex.GetType().Name}）：{ex.Message}");
+                return string.Empty;
+            }
+
+            if (scan == null) return string.Empty;
+            if (scan.Processes.Count == 0)
+            {
+                string detail = string.IsNullOrEmpty(scan.Error) ? string.Empty : $"（{scan.Error}）";
+                LogService.DebugFile($"停止占用诊断：磁盘 {cloneDisk} 上未发现打开文件的进程{detail}");
+                return Locale.T("stop.fail.deviceBusyNoHolder");
+            }
+
+            var display = new List<string>();
+            foreach (OccupantInfo occupant in scan.Processes)
+            {
+                string pid = occupant.Pids.Count > 0 ? occupant.Pids[0].ToString() : "?";
+                display.Add($"{occupant.Name}（PID {pid}）");
+                if (display.Count == 3) break;
+            }
+
+            var logParts = new List<string>();
+            foreach (OccupantInfo occupant in scan.Processes)
+            {
+                logParts.Add($"{occupant.Name}（PID {string.Join("/", occupant.Pids)}，" +
+                             $"{occupant.HandleCount} 句柄）");
+            }
+            LogService.DebugFile($"停止占用诊断：磁盘 {cloneDisk} 上 {scan.Processes.Count} 个进程：" +
+                                 string.Join("、", logParts));
+
+            return Locale.T("stop.fail.deviceBusyHolders", string.Join("、", display));
+        }
+
         /// <summary>把停止失败的原因翻成一句可读的话（分支框正文用）</summary>
         private static string DescribeStopFailure(EngineResult failed)
         {
             return failed.FailureKind switch
             {
+                StopFailureKind.InitiatorLogoutFailed when failed.LogoutRc == IscsiDeviceBusyOnSession =>
+                    Locale.T("stop.fail.deviceBusyDetail"),
                 StopFailureKind.InitiatorLogoutFailed =>
                     Locale.T("stop.fail.logoutDetail", failed.LogoutRc),
                 StopFailureKind.ExternalConnections =>

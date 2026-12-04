@@ -84,6 +84,11 @@
 - **停止失败 → 三分支**：每块失败盘各问一次（`检查占用` / `强制停止` / `确认`，最右的"确认"= 什么都不做，
   关闭与 Esc 同义）。`检查占用` 打开「占用查询」，默认选中该盘（加速中时是它的克隆盘），仍需用户点「开始检查」。
   失败原因按 `EngineResult.FailureKind` 区分：登出失败（附返回码）/ 另有发起程序连接（附条数）/ 在途未结束。
+  **设备忙（`0xEFFF0040` = `ISDSC_DEVICE_BUSY_ON_SESSION`）**：Windows 拒绝在还有程序打开着盘上文件时移除设备，
+  这不是登出 API 坏了。分支框正文会先扫一次克隆盘（复用 `VolumeOccupancy.Scan`，**3 秒超时**），
+  把最多 3 个占用进程名（PID）写进正文，完整清单落 `debug-security.log`；扫不到时提示“未发现打开文件的程序（可能是磁盘级占用）”。
+  **运行期 W3 守卫绝不探测克隆盘**：`ScanProbedDisks(skip)` 在 `Probe` 之前就跳过源盘与克隆盘，
+  否则每 2 秒一份裸盘句柄会让停止时的登出一直设备忙；守卫同时用 `Interlocked` 单飞，盘忙时不允许回调叠加。
 - **占用查询**（菜单栏「占用查询」，与加速状态无关）：选盘（只列**联机**盘，加速中的标 `(加速中)`，
   选盘框信息区底部标注 Handle2 署名）→ 进度（可取消，显示"已检查 N 个进程"）→ 结果（只读文本框，可选中复制）。
   实现 = `Engine/HandleScan/`（并入 Handle2，MIT）+ `Engine/VolumeOccupancy.cs`（盘号 → 卷设备路径前缀），
@@ -223,7 +228,7 @@
   关闭时「确定」保存、「取消」不生效。
   目录统一为 `<卷根>\FlyDisk.Cache\<设备身份散列>\`，`SsdCacheService.DescribeAllL2Caches` 只扫
   `FlyDisk.Cache` 下的**一级子目录**（旧布局不再扫描）。
-- **启动预热（W5，2026-12-04 落地）**：仅**极速模式**、默认开启（设置页独立开关；安全模式始终不预热）。
+- **启动预热（W5，2026-12-04 真机验收）**：仅**极速模式**、默认开启（设置页独立开关；安全模式始终不预热）。
   启动后延迟 **10 秒**，优先从 L2 索引取 **freq≥2** 的块；若一个都没有（第一遍刚写满 L2、还没有第二次命中），
   退化为**全部已填充的 L2 块**（freq≥0），最多取前 **1M 块**（按 LBA），以约 **100 MB/s** 读回 L1；
   **只读 L2，未命中不回源、绝不写 L2**，只走 `CacheService.TryPreheatBlock` → `InternalSetBlock`（L1）。
@@ -341,7 +346,12 @@ d:\projects\FlyDisk\
 │   ├── 启动前占用检查_设计与施工计划.md      # ★ 启动 / 校验 L2 脱机前的 Handle2 占用检查（2026-11-21）
 │   ├── 未启用-开机自动化/                   # ★ 已停用的「开机自启 + 开机保持脱机」（不参与编译；见其中 README）
 │   └── iSCSI克隆盘被判冗余路径_排障记录.md   # ★ 已知缺陷的排障记录（根因待查明，见 TODO）
-├── FlyDisk/                       # ★ 唯一项目：WinForms 管理员程序 + 引擎层
+├── FlyDisk.ISCSI/                 # ★ W6-1：iSCSI 库 fork（上游 TalAloni/iSCSIConsole 1.5.6，LGPL-3.0）
+│   ├── FlyDisk.ISCSI.csproj       #   独立类库：Nullable/ImplicitUsings 关闭，隔离第三方代码
+│   ├── ISCSI/                     #   上游 ISCSI 源码（VirtualSCSITarget / ISCSIServer / SCSI CDB）
+│   ├── Utilities/                 #   上游 Utilities 源码（ByteUtils / BlockingQueue / CountdownLatch）
+│   └── README.md / LICENSE        #   来源、改动清单与许可证
+├── FlyDisk/                       # ★ 主程序：WinForms 管理员程序 + 引擎层
 │   ├── FlyDisk.slnx / FlyDisk.csproj
 │   ├── app.manifest               # requireAdministrator（脱机 + 独占 PhysicalDrive 必需）
 │   ├── Program.cs                 # 入口 + 未处理异常兜底
@@ -428,7 +438,7 @@ d:\projects\FlyDisk\
 | --- | --- |
 | 目标框架 | .NET 10.0（`net10.0-windows`） |
 | 语言特性 | nullable、隐式 using；`AllowUnsafeBlocks` **必需**（`CacheService` 的指针操作 + `PhysicalDiskHandle` 的原始扇区读写） |
-| 外部依赖 | NuGet `ISCSI` 1.5.6（iSCSI 协议层）+ `DiskAccessLibrary.Win32` 1.6.3（`Disk` 基类与 Win32 助手），均 LGPL-3.0；`System.ServiceProcess.ServiceController` 10.0.12（拉起 MSiSCSI 服务） |
+| 外部依赖 | `FlyDisk.ISCSI`（仓库内 fork，源自 NuGet `ISCSI` 1.5.6）+ NuGet `DiskAccessLibrary.Win32` 1.6.3（`Disk` 基类与 Win32 助手），均 LGPL-3.0；`System.ServiceProcess.ServiceController` 10.0.12（拉起 MSiSCSI 服务） |
 | 管理员权限 | `app.manifest` 声明 `requireAdministrator` |
 | 数据目录 | `%ProgramData%\FlyDisk\`：`config.json`（**用户可手动修改**）+ `state.json`（程序本地状态，**不应手改**，顶部带多行注释）+ `debug-security.log` + `crash.log` + 落盘的帮助文档；L2 容器与索引在各缓存卷的 `FlyDisk.Cache\<设备身份散列>\`（`cache.dat` / `index.bin`，v4 账本头含源盘写入计数基线）。两个 JSON 都带 `SchemaVersion`，版本不符 ⇒ 旧文件改名 `.old` 并出厂重置（不迁移）。升级到账本 v4 后**不支持降级**：旧 exe 会把 v4 当版本不符而启动失败，需手动删除缓存目录。旧布局（`FlyDisk.Cache` 根目录下的同名文件）不再支持，启动时提示删除 |
-| 解决方案 | `FlyDisk/FlyDisk.slnx`（只含一个项目） |
+| 解决方案 | `FlyDisk/FlyDisk.slnx`（主程序 + `FlyDisk.ISCSI` 类库） |

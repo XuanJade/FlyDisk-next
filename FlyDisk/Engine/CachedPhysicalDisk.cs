@@ -21,6 +21,7 @@ using System.Threading;
 using DiskAccessLibrary;
 using FlyDisk.Localization;
 using FlyDisk.Models;
+using SCSI;
 
 namespace FlyDisk.Engine
 {
@@ -42,7 +43,7 @@ namespace FlyDisk.Engine
     /// 线程前提：本类的调用者是库的 target 工作线程（每个 target 一个后台线程串行执行命令），
     /// 因此 <see cref="_scratch"/> 可以复用、<see cref="PhysicalDiskHandle"/> 可以共用文件指针。
     /// </summary>
-    public sealed class CachedPhysicalDisk : Disk
+    public sealed class CachedPhysicalDisk : Disk, IFlushableBlockDevice
     {
         private readonly int BlockSize;   // 本次会话的实际块大小（见 Models.BlockGeometry，不再固定 4096）
 
@@ -132,6 +133,32 @@ namespace FlyDisk.Engine
         {
             lock (_lifecycleLock) _closed = true;
         }
+
+        /// <summary>
+        /// SCSI SYNCHRONIZE CACHE / FUA 的落盘点。
+        ///
+        /// 现在是写透传：物理盘句柄带 <c>FILE_FLAG_WRITE_THROUGH</c>，每次写完成即已落盘，
+        /// 所以这里只确认“没有关闭”。W6-2 开写回后，在同一把 <see cref="_ioLock"/> 下
+        /// drain <c>WriteBackBuffer</c>；接口与 SCSI 侧的调用点都不再变。
+        /// </summary>
+        public void Flush()
+        {
+            EnterCommand();
+            try
+            {
+                lock (_ioLock)
+                {
+                    if (_closed) throw new IOException(Locale.T("engine.disk.stopped"));
+                }
+            }
+            finally
+            {
+                ExitCommand();
+            }
+        }
+
+        /// <summary>SYNCHRONIZE CACHE(10/16) 的范围版本；写透传下与 <see cref="Flush"/> 等价。</summary>
+        public void FlushRange(long lba, long blockCount) => Flush();
 
         /// <summary>写是否已被双写守卫冻结（源盘被联机 / 同签名盘在线）。</summary>
         public bool WritesBlocked => Volatile.Read(ref _writeFault) != null;

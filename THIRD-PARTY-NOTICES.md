@@ -8,7 +8,7 @@
 
 | 组件 | 版本 | 在本项目中的用途 | 许可证 | 许可证文本 |
 | --- | --- | --- | --- | --- |
-| ISCSI | 1.5.6 | iSCSI target，PDU 编解码，登录协商，SCSI 命令分发 | LGPL-3.0-or-later | `LGPL-3.0-or-later.txt` + `GPL-3.0.txt` |
+| ISCSI（fork：`FlyDisk.ISCSI`） | 1.5.6 | iSCSI target，PDU 编解码，登录协商，SCSI 命令分发；**W6-1 起改为仓库内源码编译**（`FlyDisk.ISCSI/`） | LGPL-3.0-or-later | `LGPL-3.0-or-later.txt` + `GPL-3.0.txt` |
 | DiskAccessLibrary | 1.6.3 | `Disk` 等磁盘基类（`CachedPhysicalDisk` 继承 `Disk`） | LGPL-3.0-or-later | 同上 |
 | DiskAccessLibrary.Win32 | 1.6.3 | `PhysicalDiskControl`：磁盘几何，联机状态，设备号，设备描述符 | LGPL-3.0-or-later | 同上 |
 | System.ServiceProcess.ServiceController | 10.0.12 | 启动 MSiSCSI 服务 | MIT | `dotnet-runtime-LICENSE-MIT.txt` + `ServiceController-THIRD-PARTY-NOTICES.txt` |
@@ -24,7 +24,7 @@
 
 1. 随分发附上 LGPL-3.0 全文与 GPL-3.0 全文（LGPL-3.0 正文通过引用并入 GPL-3.0 条款），以及上方的版权声明。
 2. 不得单独出售这些库。
-3. 使用者应能自行替换这些库。本项目以 .NET 程序集形式引用它们（非静态链接），替换方式是换掉对应的 `ISCSI.dll`，`DiskAccessLibrary.dll`，`DiskAccessLibrary.Win32.dll`。
+3. 使用者应能自行替换这些库。本项目以 .NET 程序集形式引用它们（非静态链接），替换方式是换掉对应的 `FlyDisk.ISCSI.dll`，`DiskAccessLibrary.dll`，`DiskAccessLibrary.Win32.dll`。
    注意：当前发布配置 `PublishSingleFile=true`（见 `FlyDisk\Properties\PublishProfiles\FolderProfile.pubxml`）会把这些程序集打进单个 exe，替换不便。建议随分发同时提供一个非单文件的发布包（`dotnet publish -p:PublishSingleFile=false`）。
 
 ---
@@ -36,6 +36,24 @@
 | Handle2 | https://github.com/PolarGoose/Handle2 （2022） | 句柄表枚举与对象名/类型查询，改编后放在 `FlyDisk\Engine\HandleScan\`（`NtDll.cs` / `WinApi.cs` / `ProcessUtils.cs` / `HandleInfoRetriever.cs`） | MIT | `Handle2-LICENSE-MIT.txt` |
 
 **版权声明**：Copyright (c) 2022 PolarGoose
+
+---
+
+## 一之三、fork 的源码：FlyDisk.ISCSI（W6-1）
+
+| 组件 | 版本 / 来源 | 在本项目中的用途 | 许可证 | 位置 |
+| --- | --- | --- | --- | --- |
+| FlyDisk.ISCSI | 上游 ISCSI 1.5.6（https://github.com/TalAloni/iSCSIConsole 的 `ISCSI/` + `Utilities/`） | iSCSI 协议层与 SCSI 命令分发；主程序以 `ProjectReference` 引用 | LGPL-3.0-or-later | `FlyDisk.ISCSI/`（`ISCSI/` + `Utilities/`，保留原始版权头） |
+
+**版权声明**：Copyright © Tal Aloni 2012-2024
+
+**改动说明（均为 FlyDisk 增量，文件内以“FlyDisk 增量”注释标出）**：
+
+1. `VirtualSCSITarget`：`SynchronizeCache10/16` 真正调用 `IFlushableBlockDevice.Flush()/FlushRange()`（上游直接返回 Good）；Write6/10/16 解析并执行 FUA；Caching 页的 WCE/RCD 可配置（默认 WCE=0、RCD=1）。
+2. `SCSICommandDescriptorBlock`：补 `SynchronizeCache16`（0x91）的解析与分发；10/16 字节 CDB 解析并回写 FUA 位。
+3. `ISCSISession.IsFirstCmdSNPreceding`：`2 ^ 31 - 1`（异或，实际 28）改为 `(1u << 31) - 1`。
+4. `CountdownLatch.WaitUntilZero(int)` 与登出/连接释放：加 10 秒超时，避免一条卡住的 SCSI 命令永久挂住停止流程。
+5. 新增 `IFlushableBlockDevice` 接口（`DiskAccessLibrary.Disk` 没有 Flush，故旁挂）。
 
 **改动说明**：只调整了命名空间与文件布局；删除了 CLI 外壳、盘符转换器与模块扫描；过滤判据改为"句柄原始设备路径是否以目标盘的卷前缀开头"，并加入取消与进度回调。原实现的 `Watchdog` / `WorkerThreadWithDeadLockDetection` 未采用（它会留下无法终止的线程）。
 
@@ -81,7 +99,7 @@
 
 | 文件 | 覆盖对象 |
 | --- | --- |
-| `LGPL-3.0-or-later.txt` | ISCSI，DiskAccessLibrary，DiskAccessLibrary.Win32 |
+| `LGPL-3.0-or-later.txt` | FlyDisk.ISCSI（fork 自 ISCSI），DiskAccessLibrary，DiskAccessLibrary.Win32 |
 | `GPL-3.0.txt` | 上者的引用条款（LGPL-3.0 并入 GPL-3.0） |
 | `dotnet-runtime-LICENSE-MIT.txt` | System.ServiceProcess.ServiceController（.NET 运行时的 MIT 许可） |
 | `ServiceController-THIRD-PARTY-NOTICES.txt` | .NET 运行时所用第三方组件声明（随该程序集分发） |
@@ -96,7 +114,7 @@
 
 **与第三方许可证的兼容性复核**
 
-- LGPL-3.0-or-later 组件（ISCSI，DiskAccessLibrary，DiskAccessLibrary.Win32）：LGPLv3 明确允许与 GPLv3 作品组合，方向兼容；仍须满足第一节的声明与可替换要求。
+- LGPL-3.0-or-later 组件（FlyDisk.ISCSI，DiskAccessLibrary，DiskAccessLibrary.Win32）：LGPLv3 明确允许与 GPLv3 作品组合，方向兼容；仍须满足第一节的声明与可替换要求。
 - MIT 组件（System.ServiceProcess.ServiceController）：MIT 与 GPLv3 兼容，保留版权与许可声明即可。
 - Fusion Pixel Font（SIL OFL 1.1）：字体以资源形式随程序分发，字体本身继续适用 OFL，不因宿主程序改用 GPLv3 而改变；OFL 亦明确不限制作该字体渲染出的内容与宿主软件代码。
 

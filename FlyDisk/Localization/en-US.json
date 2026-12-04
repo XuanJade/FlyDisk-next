@@ -196,6 +196,9 @@
   "stop.fail.inflight": "Reads/writes are still in progress.",
   "stop.fail.connectionsDetail": "{0} initiator connection(s) still hold this disk.",
   "stop.fail.logoutDetail": "This program's session could not be logged out (code 0x{0:X8}); the disk may still be in use.",
+  "stop.fail.deviceBusyDetail": "Programs still have files open on this disk (Windows returned 0xEFFF0040: device busy), so it refuses to remove the device safely. Close them and try again, or choose Force Stop to disconnect immediately.",
+  "stop.fail.deviceBusyHolders": "Currently in use by: {0}",
+  "stop.fail.deviceBusyNoHolder": "Currently in use by: no program with open files was found (possibly a disk-level holder).",
   "stop.fail.inflightDetail": "One read/write is still in progress.",
   "stop.force.logHint": "If it does not respond for a long time, you can close this program from Task Manager; data safety is not affected.",
   "stop.force.failed": "Please close the programs using this disk and try again.",
@@ -301,6 +304,7 @@
   "main.log.occupyVerifyAborted": "L2 verification cancelled: the usage check did not pass (the disk is left untouched).",
   "main.log.cloneRetry": "Clone disk problem detected: waiting 1 second for the freshly mounted iSCSI session to settle, then stopping acceleration and logging out iSCSI (the disk stays offline), and retrying the whole start…",
   "main.log.stopFailed": "Stop failed: {0}",
+  "main.log.stopOccupancyScan": "Stop failed: checking which programs are using this disk…",
   "main.log.bitnessWarning32": "⚠ Running the 32-bit (win-x86) build: the L1 cache's unmanaged memory is capped at about 4 GB by the 32-bit address space (regardless of how much RAM you have), so \"cannot allocate a new Slab\" appears early and throughput drops sharply. Use the 64-bit build — publish RID win-x64; note that win-x86 is 32-bit, do not mix them up.",
   "main.log.updateAvailable": "New version available: current {0}, repository has {1}. Click the bottom-right corner to open the repo, or visit {2}",
 

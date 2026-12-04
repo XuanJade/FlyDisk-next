@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    iSCSI 库的 fork（W6-1）。
+
+    上游：TalAloni/iSCSIConsole 的 ISCSI/ 与 Utilities/，版本 1.5.6（LGPL-3.0-or-later）。
+    为什么要 fork：上游的 SynchronizeCache10 直接返回 Good、根本没有 SynchronizeCache16 分支、
+    Write 不看 FUA 位、Caching 页硬编码 RCD=true。写透传下这些都不要紧，但 W6-2 要开 RAM 写回，
+    没有正确的 FLUSH/FUA 语义就会在“Windows 认为已落盘”时丢数据。
+
+    本工程只做“第三方代码隔离”：Nullable / ImplicitUsings 关闭，避免上游代码产生成百上千条
+    与 FlyDisk 自身风格无关的警告；源码保持原样（只改 VirtualSCSITarget 等必要处，改动处有中文注释）。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>FlyDisk.ISCSI</AssemblyName>
+    <RootNamespace>ISCSI</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <NoWarn>1591;1573;0618;0612;CA2022;SYSLIB0011;SYSLIB0021;SYSLIB0022;SYSLIB0023</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 上游 1.5.6 的依赖：Disk 抽象类、DiskAccessLibrary.Win32 的 Win32 助手 -->
+    <PackageReference Include="DiskAccessLibrary" Version="1.6.3" />
+  </ItemGroup>
+
+</Project>

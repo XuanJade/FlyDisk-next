@@ -196,6 +196,9 @@
   "stop.fail.inflight": "还有读写没有结束。",
   "stop.fail.connectionsDetail": "还有 {0} 条发起程序连接挂着这块盘。",
   "stop.fail.logoutDetail": "本程序的会话登出失败（返回码 0x{0:X8}），盘可能仍被程序占用。",
+  "stop.fail.deviceBusyDetail": "这块盘上还有程序打开着文件（Windows 返回 0xEFFF0040：设备正在使用），系统拒绝安全移除它。请关闭这些程序后重试，或选择「强制停止」立即断开。",
+  "stop.fail.deviceBusyHolders": "当前占用：{0}",
+  "stop.fail.deviceBusyNoHolder": "当前占用：未发现打开文件的程序（可能是磁盘级占用）。",
   "stop.fail.inflightDetail": "还有一条读写没有结束。",
   "stop.force.logHint": "若长时间无响应，可直接通过任务管理器关闭本程序，不会影响数据安全。",
   "stop.force.failed": "请关闭正在使用这块盘的程序后重试。",
@@ -301,6 +304,7 @@
   "main.log.occupyVerifyAborted": "已取消 L2 校验：未通过占用检查（硬盘保持原状）。",
   "main.log.cloneRetry": "检测到克隆盘异常：等 1 秒让刚建立的 iSCSI 会话稳定，再停止加速、摘掉连接（磁盘保持脱机），然后整装重来一次…",
   "main.log.stopFailed": "停止失败：{0}",
+  "main.log.stopOccupancyScan": "停止失败：正在检查是哪几个程序占用了这块盘…",
   "main.log.bitnessWarning32": "⚠ 当前运行的是 32 位（win-x86）版本：L1 缓存的非托管内存被 32 位地址空间限制在约 4GB 以内（与物理内存多少无关），会过早出现「无法分配新的 Slab」，导致性能大幅下降。请改用 64 位版本——发布 RID 用 win-x64；注意 win-x86 是 32 位，别搞混。",
   "main.log.updateAvailable": "发现新版本：当前 {0}，仓库最新 {1}。可以点击右下角进入仓库查看更新，或前往 {2}",
 

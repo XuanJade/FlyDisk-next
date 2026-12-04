@@ -70,11 +70,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- iSCSI 协议层不自研：直接用现成库（LGPL-3.0，动态引用）。
-         ISCSI 提供 PDU 编解码 / 登录协商 / SCSI 命令分发（VirtualSCSITarget）；
-         DiskAccessLibrary.Win32 提供 PhysicalDiskControl（几何/联机状态/设备描述符）等 Win32 助手。
-         我们只需实现 Disk 抽象类的 4 个成员（见 Engine/CachedPhysicalDisk.cs）。 -->
-    <PackageReference Include="ISCSI" Version="1.5.6" />
+    <!-- iSCSI 协议层：W6-1 起改为仓库内的 fork（FlyDisk.ISCSI，LGPL-3.0，源码在 ..\FlyDisk.ISCSI\）。
+         上游的 SynchronizeCache10 不落盘、没有 SynchronizeCache16、Write 不看 FUA——
+         写透传下无害，W6-2 的 RAM 写回必须先补齐这些语义，否则 Windows 以为已落盘时会丢数据。
+         DiskAccessLibrary.Win32 仍走 NuGet：提供 PhysicalDiskControl（几何/联机状态/设备描述符）。 -->
+    <ProjectReference Include="..\FlyDisk.ISCSI\FlyDisk.ISCSI.csproj" />
     <PackageReference Include="DiskAccessLibrary.Win32" Version="1.6.3" />
 
     <!-- 自动挂载 iSCSI：先用 ServiceController 把 MSiSCSI 服务拉起来，再调 iscsidsc.dll 登录。

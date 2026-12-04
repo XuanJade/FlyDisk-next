@@ -104,6 +104,13 @@ namespace FlyDisk.Engine
         private System.Threading.Timer? _sourceGuardTimer;
         private volatile bool _sourceGuardEnabled;
 
+        /// <summary>
+        /// 守卫的单飞标志：0 = 空闲，1 = 有一轮正在探测。
+        /// 盘忙时 <see cref="PhysicalDiskHandle.Probe"/> 可能变慢，而 Timer 仍每 2 秒回调一次；
+        /// 不挡住重叠回调，句柄会越攥越多（甚至一直握着克隆盘），反过来卡住停止时的 iSCSI 登出。
+        /// </summary>
+        private int _sourceGuardBusy;
+
         // ===== 预热（W5）=====
         private long[] _preheatBlocks = Array.Empty<long>();
         private CancellationTokenSource? _preheatCts;
@@ -391,6 +398,9 @@ namespace FlyDisk.Engine
             }
 
             var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
+            // 写透传：WCE=0（Windows 不依赖我们的写缓存）。W6-2 开写回后才按 policy 置 true；
+            // 注意在 P3 之前不要读取 WritePolicy.Deferred（见 AGENTS.md §2.7）。
+            target.WriteCacheEnabled = false;
             target.OnStandardInquiry += Target_OnStandardInquiry;
             target.OnUnitSerialNumberInquiry += Target_OnUnitSerialNumberInquiry;
             target.OnAuthorizationRequest += Target_OnAuthorizationRequest;
@@ -1093,6 +1103,10 @@ namespace FlyDisk.Engine
         /// </summary>
         private void CheckSourceGuard()
         {
+            // 单飞：上一轮没结束就跳过这一拍。绝不能排队——叠加的探测会同时握着多份裸盘句柄，
+            // 其中就包括克隆盘；那会让停止时的 iSCSI 登出一直返回“设备忙”（0xEFFF0040）。
+            if (Interlocked.Exchange(ref _sourceGuardBusy, 1) != 0) return;
+
             try
             {
                 if (!_sourceGuardEnabled) return;
@@ -1112,32 +1126,27 @@ namespace FlyDisk.Engine
                 string identity = _diskIdentity ?? string.Empty;
                 if (identity.Length == 0) return;
 
-                foreach (int diskNumber in ScanProbedDiskNumbers())
+                // 克隆盘与源盘**在探测之前**就跳过：源盘被本程序独占、探也探不到；克隆盘更不该
+                // 每 2 秒被打开一次——它正是停止时要登出的那块设备，任何裸盘句柄都可能让登出失败。
+                var skip = new HashSet<int>(_cloneDiskNumbers) { device.DiskNumber };
+                foreach (PhysicalDiskInfo other in ScanProbedDisks(skip))
                 {
-                    if (diskNumber == device.DiskNumber) continue;
-                    if (_cloneDiskNumbers.Contains(diskNumber)) continue;
+                    if (!other.IsOnline) continue;
+                    if (!string.Equals(PhysicalDiskHandle.DescribeIdentity(other), identity,
+                            StringComparison.Ordinal)) continue;
 
-                    try
-                    {
-                        PhysicalDiskInfo other = PhysicalDiskHandle.Probe(diskNumber, logDetails: false);
-                        if (!other.IsOnline) continue;
-                        if (!string.Equals(PhysicalDiskHandle.DescribeIdentity(other), identity,
-                                StringComparison.Ordinal)) continue;
-
-                        FaultSourceGuard(Locale.T("engine.guard.sameSignature", diskNumber));
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        // 单块盘探不到（刚拔出 / 正被别的程序独占）不能当成同签名在线。
-                        LogService.DebugFile($"双写守卫：探测磁盘 {diskNumber} 失败（{ex.GetType().Name}）：{ex.Message}");
-                    }
+                    FaultSourceGuard(Locale.T("engine.guard.sameSignature", other.DiskNumber));
+                    return;
                 }
             }
             catch (Exception ex)
             {
                 // Timer 回调逸出的异常会终结进程 ⇒ 必须在这里兜住
                 LogService.DebugFile($"双写守卫复核异常：{ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _sourceGuardBusy, 0);
             }
         }
 
@@ -1441,28 +1450,39 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
-        /// 扫描此刻**能被探测到**的物理盘号。
+        /// 扫描此刻**能被探测到**的物理盘（返回信息快照，调用方不必再 Probe 一次）。
         ///
         /// **刻意不用 <see cref="PhysicalDiskHandle.Enumerate"/>**：它内部的 <c>GetPhysicalDiskIndexList</c>
         /// 会给每块盘取一次设备号，而在本程序**独占持有源盘**期间那个句柄开不出来（共享冲突 ⇒ 取号抛异常），
         /// 异常会掀翻整份清单——"登录前后各枚举一次"这条路就永远失败。这里逐号 Probe、失败即跳过：
         /// 独占中的源盘自然落在两侧清单之外，不影响取差集（我们要的是"新出现的盘"，不是源盘）。
+        ///
+        /// <paramref name="skip"/> 里的盘号**不会被打开**。运行期守卫用它跳过源盘与克隆盘：
+        /// 克隆盘是停止时要登出的那块设备，守卫每 2 秒开它一次就可能让登出返回 0xEFFF0040（设备忙）。
         /// </summary>
-        private static HashSet<int> ScanProbedDiskNumbers()
+        private static List<PhysicalDiskInfo> ScanProbedDisks(HashSet<int>? skip = null)
         {
-            var numbers = new HashSet<int>();
+            var disks = new List<PhysicalDiskInfo>();
             for (int n = 0; n < MaxProbedDiskNumber; n++)
             {
+                if (skip != null && skip.Contains(n)) continue;
                 try
                 {
-                    PhysicalDiskHandle.Probe(n, logDetails: false);
-                    numbers.Add(n);
+                    disks.Add(PhysicalDiskHandle.Probe(n, logDetails: false));
                 }
                 catch
                 {
                     // 不存在 / 被本程序独占（源盘）/ 无介质：一律当作"不在视野里"
                 }
             }
+            return disks;
+        }
+
+        /// <summary>扫描此刻**能被探测到**的物理盘号（启动期取差集用；运行期守卫改用 <see cref="ScanProbedDisks"/>）</summary>
+        private static HashSet<int> ScanProbedDiskNumbers()
+        {
+            var numbers = new HashSet<int>();
+            foreach (PhysicalDiskInfo disk in ScanProbedDisks()) numbers.Add(disk.DiskNumber);
             return numbers;
         }
 
