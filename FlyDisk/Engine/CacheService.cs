@@ -304,6 +304,24 @@ namespace FlyDisk.Engine
         /// <summary>L2 统计快照（未启用时为 null）</summary>
         public SsdCacheService? SsdCache => _ssd;
 
+        /// <summary>预热候选：L2 中 freq≥2 的块（构造完成后、target 接受命令前调用）。</summary>
+        public long[] CollectPreheatCandidates()
+            => _ssd?.CollectPreheatCandidates() ?? Array.Empty<long>();
+
+        /// <summary>
+        /// 预热一块：L1 命中直接返回；否则只查 L2，命中后仅晋升 L1（**不写 L2、不回源**）。
+        /// 由 <see cref="CachedPhysicalDisk"/> 在 IO 锁内调用，与 SCSI 命令串行。
+        /// </summary>
+        public bool TryPreheatBlock(long blockIndex, byte[] buffer, int offset)
+        {
+            if (!_config.EnableMemoryCache) return false;
+            if (InternalTryGetBlock(blockIndex, buffer, offset)) return true;
+
+            if (_ssd == null || !_ssd.TryRead(blockIndex, buffer, offset)) return false;
+            if (CanCache()) InternalSetBlock(blockIndex, buffer, offset);   // 只填 L1
+            return true;
+        }
+
         /// <summary>
         /// 生成缓存部分的统计快照（设备与 IO 计数由 <see cref="TargetService.CreateSnapshot"/> 补齐）。
         /// 只读上述计数器，**不遍历任何集合**——本方法运行在 UI 定时器线程上，与 IO 线程并发。

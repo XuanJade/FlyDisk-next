@@ -182,6 +182,18 @@ namespace FlyDisk.Models
         /// <summary>是否启用内存缓存（关闭后仅透传）</summary>
         public bool EnableMemoryCache { get; set; } = true;
 
+        /// <summary>
+        /// 是否允许启动后预热：把 L2 中访问频次 ≥2 的块读回 L1（**默认不读源盘**）。
+        /// 只有极速模式的盘会真正启用；安全模式始终不预热。独立于 L2 开关。
+        /// </summary>
+        public bool EnablePreheat { get; set; } = true;
+
+        /// <summary>预热开始前的延迟（秒）：避开登录/启动高峰。0 = 立即开始。</summary>
+        public int PreheatDelaySeconds { get; set; } = 10;
+
+        /// <summary>预热限速（MB/s，10 进制）；0 = 不预热（当作总开关关闭）。</summary>
+        public int PreheatRateMBps { get; set; } = 100;
+
         /// <summary>开始淘汰的系统内存占用比例（达到后不再扩池，改为按 LRU 回收最冷的块）</summary>
         public double EvictionThreshold { get; set; } = 0.8;
 

@@ -73,6 +73,9 @@ namespace FlyDisk.Models
         /// <summary>写回窗口（毫秒），仅极速模式使用；解析时夹到 [500, 10000]。</summary>
         public int DeferredWindowMs { get; set; } = DefaultDeferredWindowMs;
 
+        /// <summary>该盘启动后是否预热（仅极速模式且全局 EnablePreheat 开启时生效）。</summary>
+        public bool PreheatEnabled { get; set; } = true;
+
         /// <summary>逐字段深拷贝（全部是字符串 / 值类型，浅拷贝即深拷贝）——模式管理窗口在副本上编辑用。</summary>
         public DiskModeConfig Clone() => (DiskModeConfig)MemberwiseClone();
 
@@ -175,6 +178,15 @@ namespace FlyDisk.Models
         /// <summary>顺序流采样准入的间隔（每 N 块收 1 块）。</summary>
         public int StreamSampleEvery { get; init; }
 
+        /// <summary>启动后是否预热（仅极速 + 全局开关 + 该盘条目开启）。</summary>
+        public bool PreheatEnabled { get; init; }
+
+        /// <summary>预热开始前延迟（秒）；关掉预热时为 0。</summary>
+        public int PreheatDelaySeconds { get; init; }
+
+        /// <summary>预热限速 MB/s；0 = 不预热。</summary>
+        public int PreheatRateMBps { get; init; }
+
         /// <summary>是否启用 read-around 预读（仅极速）。</summary>
         public bool ReadAround { get; init; }
 
@@ -206,6 +218,9 @@ namespace FlyDisk.Models
             SsdGhostFraction = config.SsdCacheGhostFraction,
             StreamBypass = true,
             StreamSampleEvery = 8,
+            PreheatEnabled = false,
+            PreheatDelaySeconds = 0,
+            PreheatRateMBps = 0,
             ReadAround = false,
             ReadAroundBlocks = 0,
         };
@@ -230,6 +245,9 @@ namespace FlyDisk.Models
                 SsdGhostFraction = 2.0,
                 StreamBypass = true,
                 StreamSampleEvery = 16,
+                PreheatEnabled = config.EnablePreheat && entry.PreheatEnabled && config.PreheatRateMBps > 0,
+                PreheatDelaySeconds = Math.Clamp(config.PreheatDelaySeconds, 0, 3600),
+                PreheatRateMBps = Math.Clamp(config.PreheatRateMBps, 0, 10000),
                 ReadAround = true,
                 ReadAroundBlocks = 32,
             };

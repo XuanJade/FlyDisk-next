@@ -419,6 +419,7 @@ namespace FlyDisk
                     Mode = "speed",
                     JournalEnabled = row.HasL2 && row.Journal.Checked,
                     DeferredWindowMs = (int)row.Window.Value,
+                    PreheatEnabled = row.Existing?.PreheatEnabled ?? true,
                 });
             }
             return result;

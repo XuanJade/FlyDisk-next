@@ -91,6 +91,18 @@ namespace FlyDisk.Models
         /// <summary>read-around 块数</summary>
         public int ReadAroundBlocks { get; set; }
 
+        /// <summary>本次会话是否安排了预热</summary>
+        public bool PreheatEnabled { get; set; }
+
+        /// <summary>预热是否正在运行（含延迟等待）</summary>
+        public bool PreheatActive { get; set; }
+
+        /// <summary>预热候选块数（L2 中 freq≥2 的块）</summary>
+        public int PreheatTotalBlocks { get; set; }
+
+        /// <summary>已经尝试过的预热块数</summary>
+        public int PreheatDoneBlocks { get; set; }
+
         /// <summary>目标 IQN</summary>
         public string TargetIqn { get; set; } = string.Empty;
 

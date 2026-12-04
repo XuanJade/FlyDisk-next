@@ -85,6 +85,8 @@ namespace FlyDisk.Engine
         private string? _writeFault;
         private readonly object _lifecycleLock = new();
         private readonly ManualResetEventSlim _idle = new(true);
+        // SCSI 读写与预热共用：预热是后台线程，必须在同一把锁内访问 CacheService/L2。
+        private readonly object _ioLock = new();
 
         public CachedPhysicalDisk(IBlockSource raw, CacheService cache, int blockSize, CachePolicy policy)
         {
@@ -178,9 +180,24 @@ namespace FlyDisk.Engine
 
         #region 读
 
+        /// <summary>
+        /// 预热一块：**只查 L1/L2 并填 L1，绝不回源、绝不写 L2**。
+        /// 与 SCSI 读写共用 _ioLock，避免后台线程与 target 工作线程同时碰非线程安全的 L2。
+        /// </summary>
+        public bool TryPreheatBlock(long blockIndex)
+        {
+            lock (_ioLock)
+            {
+                if (_closed) return false;
+                return _cache.TryPreheatBlock(blockIndex, _scratch, 0);
+            }
+        }
+
         public override byte[] ReadSectors(long lba, int sectorCount)
         {
             EnterCommand();
+            lock (_ioLock)
+            {
             try
             {
                 int bytesPerSector = BytesPerSector;
@@ -242,6 +259,7 @@ namespace FlyDisk.Engine
             finally
             {
                 ExitCommand();
+            }
             }
         }
 
@@ -356,6 +374,8 @@ namespace FlyDisk.Engine
         public override void WriteSectors(long lba, byte[] data)
         {
             EnterCommand();
+            lock (_ioLock)
+            {
             try
             {
                 // 双写守卫：源盘可能已经被系统联机（同签名盘同时在线）。任何写都不能再下发，
@@ -421,6 +441,7 @@ namespace FlyDisk.Engine
             finally
             {
                 ExitCommand();
+            }
             }
         }
 

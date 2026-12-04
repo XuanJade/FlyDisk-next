@@ -17,6 +17,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -102,6 +103,16 @@ namespace FlyDisk.Engine
 
         private System.Threading.Timer? _sourceGuardTimer;
         private volatile bool _sourceGuardEnabled;
+
+        // ===== 预热（W5）=====
+        private long[] _preheatBlocks = Array.Empty<long>();
+        private CancellationTokenSource? _preheatCts;
+        private Task? _preheatTask;
+        private int _preheatDone;
+        private volatile bool _preheatActive;
+
+        /// <summary>预热开始 / 进度 / 完成 / 取消的人类可读消息（UI 写主日志）。</summary>
+        public event Action<string>? OnPreheatStatus;
 
         /// <summary>源盘属性 / 同签名盘复核周期；2 秒 ≤ 清单要求的 5 秒。</summary>
         private const int SourceGuardIntervalMs = 2000;
@@ -273,7 +284,11 @@ namespace FlyDisk.Engine
                                             $"（Slab {geometry.SlabBytes / 1024} KiB / {geometry.SlotsPerSlab} 槽）");
 
                 EngineResult result = RunWithSource(device, device.ToBlockSourceInfo(allowOnlineLedger));
-                if (result.Ok) StartSourceGuard();
+                if (result.Ok)
+                {
+                    StartSourceGuard();
+                    StartPreheat();
+                }
                 return result;
             }
             catch (IscsiCloneCheckException)
@@ -355,6 +370,8 @@ namespace FlyDisk.Engine
             CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
             _cache = new CacheService(_config, info, geometry, policy);
             _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy);
+            // 候选必须在 target 接受命令之前收集：SsdCacheService 直接读槽数组，不是线程安全的。
+            _preheatBlocks = policy.PreheatEnabled ? _cache.CollectPreheatCandidates() : Array.Empty<long>();
 
             var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
             target.OnStandardInquiry += Target_OnStandardInquiry;
@@ -645,7 +662,9 @@ namespace FlyDisk.Engine
             // ⓪ 自动挂载会话由调用方在进入 StopCore 之前摘除：
             //    StopRunningCore 会按 0s / 0.5s / 1s 重试 3 次，StopForShutdownCore 只试一次。
 
-            // ⓪ 先停运行期守卫，避免它在收尾时读到已释放的句柄 / 克隆盘清单。
+            // ⓪ 先停预热与运行期守卫：预热线程持有 IO 锁，必须等它退出再关缓存。
+            StopPreheat();
+            _preheatBlocks = Array.Empty<long>();
             StopSourceGuard();
 
             // ① 先停 target：不再接受新命令、断开会话
@@ -948,6 +967,10 @@ namespace FlyDisk.Engine
                 DeviceWasOffline = info != null && !info.WasOnline,
                 SourceGuardFaulted = _disk?.WritesBlocked ?? false,
                 SourceGuardMessage = _disk?.WriteBlockMessage ?? string.Empty,
+                PreheatEnabled = _config.RuntimePolicy?.PreheatEnabled == true && _preheatBlocks.Length > 0,
+                PreheatActive = _preheatActive,
+                PreheatTotalBlocks = _preheatBlocks.Length,
+                PreheatDoneBlocks = Volatile.Read(ref _preheatDone),
                 ActiveConnections = IsRunning ? GetActiveConnectionCount() : 0,
                 Mode = _config.RuntimePolicy?.Mode ?? CacheMode.Safe,
                 WriteStrategy = _config.RuntimePolicy?.Write ?? WritePolicy.WriteThrough,
@@ -1107,6 +1130,7 @@ namespace FlyDisk.Engine
             CachedPhysicalDisk? disk = _disk;
             if (disk == null || !disk.BlockWrites(message)) return;
 
+            StopPreheat();
             StopSourceGuard();
             LogService.DebugFile($"双写守卫：{message}");
             try
@@ -1117,6 +1141,124 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile($"双写守卫通知 UI 失败：{ex.Message}");
             }
+        }
+
+        #endregion
+
+        #region 预热（W5）
+
+        /// <summary>启动预热：从已载入的 L2 索引中取 freq≥2 的块，延迟后按 LBA 顺序读回 L1。</summary>
+        private void StartPreheat()
+        {
+            CachePolicy? policy = _config.RuntimePolicy;
+            if (_disk == null || _preheatBlocks.Length == 0 || policy == null || !policy.PreheatEnabled) return;
+
+            StopPreheat();
+            var cts = new CancellationTokenSource();
+            _preheatCts = cts;
+            Interlocked.Exchange(ref _preheatDone, 0);
+            _preheatActive = true;
+            NotifyPreheat(Locale.T("engine.preheat.start", _preheatBlocks.Length,
+                policy.PreheatDelaySeconds, policy.PreheatRateMBps));
+            _preheatTask = Task.Run(() => PreheatLoop(policy, cts.Token));
+        }
+
+        /// <summary>UI 可主动取消；停止加速时也会自动调用。</summary>
+        public void CancelPreheat()
+        {
+            bool wasActive = _preheatActive;
+            StopPreheat();
+            if (wasActive) NotifyPreheat(Locale.T("engine.preheat.cancelled"));
+        }
+
+        private void StopPreheat()
+        {
+            CancellationTokenSource? cts = Interlocked.Exchange(ref _preheatCts, null);
+            if (cts == null)
+            {
+                _preheatActive = false;
+                return;
+            }
+
+            try { cts.Cancel(); } catch { /* 已释放 */ }
+            Task? task = Interlocked.Exchange(ref _preheatTask, null);
+            // 必须等预热线程真正退出再让调用方去关缓存：它可能正卡在 _ioLock 上。
+            // 预热每块很短，取消后通常立即退出；这里不设超时，宁可等也不能让它在 Release 后碰缓存。
+            try { task?.Wait(); }
+            catch (AggregateException ex) when (ex.InnerException is OperationCanceledException) { }
+            catch (Exception ex) { LogService.DebugFile($"预热停止等待异常：{ex.Message}"); }
+            cts.Dispose();
+            _preheatActive = false;
+        }
+
+        private void PreheatLoop(CachePolicy policy, CancellationToken ct)
+        {
+            long blockBytes = _geometry?.BlockSize ?? 0;
+            long rateBytesPerSecond = Math.Max(0, policy.PreheatRateMBps) * 1_000_000L;
+            try
+            {
+                if (policy.PreheatDelaySeconds > 0)
+                {
+                    Task.Delay(TimeSpan.FromSeconds(policy.PreheatDelaySeconds), ct).GetAwaiter().GetResult();
+                }
+
+                var clock = Stopwatch.StartNew();
+                long attemptedBytes = 0;
+                int lastPercent = -1;
+                int total = _preheatBlocks.Length;
+
+                for (int i = 0; i < total; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    CachedPhysicalDisk? disk = _disk;
+                    if (disk == null) break;
+
+                    disk.TryPreheatBlock(_preheatBlocks[i]);   // 只查 L1/L2，不回源、不写 L2
+                    Interlocked.Exchange(ref _preheatDone, i + 1);
+                    attemptedBytes += blockBytes;
+
+                    int percent = total == 0 ? 100 : (int)((long)(i + 1) * 100 / total);
+                    if (percent >= lastPercent + 10 || i == total - 1)
+                    {
+                        lastPercent = percent;
+                        NotifyPreheat(Locale.T("engine.preheat.progress", percent));
+                    }
+
+                    if (rateBytesPerSecond > 0)
+                    {
+                        long targetMs = attemptedBytes * 1000 / rateBytesPerSecond;
+                        long waitMs = targetMs - clock.ElapsedMilliseconds;
+                        if (waitMs > 0)
+                        {
+                            Task.Delay((int)Math.Min(waitMs, 1000), ct).GetAwaiter().GetResult();
+                        }
+                    }
+                }
+
+                if (!ct.IsCancellationRequested)
+                {
+                    NotifyPreheat(Locale.T("engine.preheat.done", total));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // StopPreheat / 停止加速：不写日志，调用方按需提示
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"预热异常（已停止预热，不影响读写）：{ex.Message}");
+                NotifyPreheat(Locale.T("engine.preheat.failed", ex.Message));
+            }
+            finally
+            {
+                _preheatActive = false;
+            }
+        }
+
+        private void NotifyPreheat(string message)
+        {
+            try { OnPreheatStatus?.Invoke(message); }
+            catch (Exception ex) { LogService.DebugFile($"预热状态通知失败：{ex.Message}"); }
         }
 
         #endregion

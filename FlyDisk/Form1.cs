@@ -1635,6 +1635,8 @@ namespace FlyDisk
                 Log(Locale.T("main.log.iscsiConnected", initiator, endpoint));
             // 手动挂载模式下克隆盘检查发现问题时，由引擎抛已本地化的说明，这里写进主日志。
             engine.OnCloneDiskIssue += message => Log(message);
+            // 预热开始 / 10% 进度 / 完成 / 取消：直接写主日志；状态栏另显示百分比。
+            engine.OnPreheatStatus += message => Log(message);
 
             // 双写守卫：引擎已在后台冻结写路径；这里负责把“立即停止加速”明确告诉用户。
             // 事件来自 2 秒守卫线程，必须切回 UI 线程再弹窗。
@@ -2932,8 +2934,18 @@ namespace FlyDisk
                 else safe++;
             }
 
-            if (safe + speed == 0) return Locale.T("mode.status.none");
-            return Locale.T("mode.status.running", safe, speed);
+            string text = safe + speed == 0
+                ? Locale.T("mode.status.none")
+                : Locale.T("mode.status.running", safe, speed);
+
+            CacheStats? stats = _lastStats;
+            if (stats?.PreheatActive == true && stats.PreheatTotalBlocks > 0)
+            {
+                int percent = (int)Math.Clamp(
+                    (long)stats.PreheatDoneBlocks * 100 / stats.PreheatTotalBlocks, 0, 100);
+                text += Locale.T("mode.status.preheat", percent);
+            }
+            return text;
         }
 
         /// <summary>

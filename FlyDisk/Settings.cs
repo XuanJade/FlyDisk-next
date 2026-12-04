@@ -64,6 +64,7 @@ namespace FlyDisk
             Bind("settings.stop", lblStop);
             Bind("settings.l1Max", lblL1Max);
             Bind("settings.l1NoCap", chkL1NoCap);
+            Bind("settings.preheat", chkPreheat);
             Bind("settings.save", btnSave);
             Bind("settings.docs", btnDocs);
             Bind("settings.groupDisk", groupBoxDisk);
@@ -127,6 +128,7 @@ namespace FlyDisk
             _tips.SetToolTip(lblL1Max, Locale.T("settings.tip.l1Max"));
             _tips.SetToolTip(numL1Max, Locale.T("settings.tip.l1Max"));
             _tips.SetToolTip(chkL1NoCap, Locale.T("settings.tip.l1Max"));
+            _tips.SetToolTip(chkPreheat, Locale.T("settings.tip.preheat"));
             _tips.SetToolTip(label2, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(txtListenAddress, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(lblListenPort, Locale.T("settings.tip.listenPort"));
@@ -148,6 +150,7 @@ namespace FlyDisk
             chkAutoIscsiLogin.Checked = _config.EnableAutoIscsiLogin;
 
             chkEnableCache.Checked = _config.EnableMemoryCache;
+            chkPreheat.Checked = _config.EnablePreheat;
 
             // 手改过 config.json 时阈值可能越界 / 两条水位互相颠倒：夹到滑块范围内并保证"淘汰线 < 停止线"
             int evictionPercent = Math.Clamp((int)Math.Round(_config.EvictionThreshold * 100),
@@ -361,6 +364,7 @@ namespace FlyDisk
             _config.EnableAutoIscsiLogin = chkAutoIscsiLogin.Checked;
 
             _config.EnableMemoryCache = chkEnableCache.Checked;
+            _config.EnablePreheat = chkPreheat.Checked;
             _config.EvictionThreshold = trackEviction.Value / 100.0;
             _config.StopCachingThreshold = trackStop.Value / 100.0;
             _config.L1MaxBytes = chkL1NoCap.Checked

@@ -64,6 +64,7 @@ namespace FlyDisk
             lblL2Summary = new Label();
             btnL2Manage = new Button();
             btnModeManage = new Button();
+            chkPreheat = new CheckBox();
             lblMemEstimate = new Label();
             groupBoxDisk = new GroupBox();
             label2 = new Label();
@@ -244,9 +245,10 @@ namespace FlyDisk
             groupBoxSsd.Controls.Add(lblL2Summary);
             groupBoxSsd.Controls.Add(btnL2Manage);
             groupBoxSsd.Controls.Add(btnModeManage);
+            groupBoxSsd.Controls.Add(chkPreheat);
             groupBoxSsd.Location = new Point(20, 285);
             groupBoxSsd.Name = "groupBoxSsd";
-            groupBoxSsd.Size = new Size(400, 110);
+            groupBoxSsd.Size = new Size(400, 140);
             groupBoxSsd.TabIndex = 1;
             groupBoxSsd.TabStop = false;
             groupBoxSsd.Text = "SSD 二级缓存（L2，每盘独立配置）";
@@ -260,7 +262,7 @@ namespace FlyDisk
             lblL2Summary.Text = "尚未配置 L2";
             // 
             // btnL2Manage
-            btnL2Manage.Location = new Point(15, 72);
+            btnL2Manage.Location = new Point(15, 105);
             btnL2Manage.Name = "btnL2Manage";
             btnL2Manage.Size = new Size(120, 28);
             btnL2Manage.TabIndex = 1;
@@ -270,7 +272,7 @@ namespace FlyDisk
             //
             // btnModeManage
             //
-            btnModeManage.Location = new Point(145, 72);
+            btnModeManage.Location = new Point(145, 105);
             btnModeManage.Name = "btnModeManage";
             btnModeManage.Size = new Size(120, 28);
             btnModeManage.TabIndex = 2;
@@ -281,7 +283,17 @@ namespace FlyDisk
             // lblMemEstimate
             lblMemEstimate.AutoSize = false;
             lblMemEstimate.ForeColor = SystemColors.GrayText;
-            lblMemEstimate.Location = new Point(20, 405);
+            chkPreheat.AutoSize = true;
+            chkPreheat.Location = new Point(15, 76);
+            chkPreheat.Name = "chkPreheat";
+            chkPreheat.Size = new Size(260, 21);
+            chkPreheat.TabIndex = 3;
+            chkPreheat.Text = "启动后预热（仅极速盘，只读 L2）";
+            chkPreheat.UseVisualStyleBackColor = true;
+            //
+            // lblMemEstimate
+            //
+            lblMemEstimate.Location = new Point(20, 435);
             lblMemEstimate.Name = "lblMemEstimate";
             lblMemEstimate.Size = new Size(400, 44);
             lblMemEstimate.TabIndex = 2;
@@ -596,6 +608,7 @@ namespace FlyDisk
         private Label lblL2Summary;
         private Button btnL2Manage;
         private Button btnModeManage;
+        private CheckBox chkPreheat;
         private Label lblMemEstimate;
         private GroupBox groupBoxDisk;
         private Label label2;

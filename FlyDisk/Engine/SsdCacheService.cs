@@ -1004,6 +1004,26 @@ namespace FlyDisk.Engine
 
         public long TotalSlots => _slotCount;
 
+        /// <summary>
+        /// 收集 L2 中访问频次 ≥ <paramref name="minFreq"/> 的块号，按块号升序返回（预热用）。
+        /// **只能在 target 开始接受命令之前调用**：它直接读槽数组，而 SsdCacheService 本身不是线程安全的。
+        /// </summary>
+        public long[] CollectPreheatCandidates(int minFreq = 2)
+        {
+            if (_slotBlockIndex == null || _slotBlockIndex.Length == 0) return Array.Empty<long>();
+            int need = Math.Clamp(minFreq, 1, MAX_FREQ);
+            var blocks = new List<long>();
+            for (int slot = 0; slot < _slotCount; slot++)
+            {
+                long block = _slotBlockIndex[slot];
+                if (block < 0) continue;
+                if ((_slotFlags[slot] & FREQ_MASK) < need) continue;
+                blocks.Add(block);
+            }
+            blocks.Sort();
+            return blocks.ToArray();
+        }
+
         /// <summary>装载时读到的源盘写入基线（UI 已据此判过；引擎只用它继承"活性已证明"标记）</summary>
         public L2SourceState LoadedSourceState => _loadedSourceState;
         public long UsedSlots => Interlocked.Read(ref _usedSlots);

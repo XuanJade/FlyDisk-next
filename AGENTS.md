@@ -223,6 +223,12 @@
   关闭时「确定」保存、「取消」不生效。
   目录统一为 `<卷根>\FlyDisk.Cache\<设备身份散列>\`，`SsdCacheService.DescribeAllL2Caches` 只扫
   `FlyDisk.Cache` 下的**一级子目录**（旧布局不再扫描）。
+- **启动预热（W5，2026-12-04 落地）**：仅**极速模式**、默认开启（设置页独立开关；安全模式始终不预热）。
+  启动后延迟 **10 秒**，从 L2 索引取 **freq≥2** 的块，按 LBA 排序，以约 **100 MB/s** 读回 L1；
+  **只读 L2，未命中不回源、绝不写 L2**，只走 `CacheService.TryPreheatBlock` → `InternalSetBlock`（L1）。
+  候选在 target 接受命令前收集；预热线程与 SCSI 读写共用 `CachedPhysicalDisk._ioLock`；停止加速/写冻结会取消并等待预热退出。
+  状态栏显示“预热 x%”，主日志记录开始/每 10%/完成/取消；配置项 `EnablePreheat`、`PreheatDelaySeconds`、`PreheatRateMBps`、
+  每盘 `DiskModeConfig.PreheatEnabled`。
 - **L2 元数据内存守卫（W4，2026-12-04 落地）**：启动前按 **58 B/槽 + 40 B/ghost 条**估算常驻内存，
   超过物理内存 **10%** 即拒绝启动（UI 预检给出逐盘原因与“调大块大小 / 降低上限”建议；引擎构造函数在分配大数组前再守一道，
   抛 `L2MemoryBudgetException`）。ghost 条目数先按 long 算再夹到 int 安全范围；极端配置不会走到 `new long[1<<30]`。
