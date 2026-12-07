@@ -17,6 +17,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using DiskAccessLibrary;
@@ -102,6 +103,15 @@ namespace FlyDisk.Engine
         private volatile bool _journalFaulted;
         private long _writeBackFlushes;
         private long _writeBackReads;
+
+        // ===== 源盘 I/O 计时（W8.1 P0）=====
+        // 只用于回答"执行时间里有多少花在源盘上"；读写主路径本身不受影响。
+        private long _sourceReads;
+        private long _sourceReadTicks;
+        private long _sourceReadBytes;
+        private long _sourceWrites;
+        private long _sourceWriteTicks;
+        private long _sourceWriteBytes;
 
         /// <summary>单次落盘批量的上限（4 MiB）：连续块合并成一次源写，同时避免长时间占着 IO 锁。</summary>
         private const int MaxFlushBatchBytes = 4 * 1024 * 1024;
@@ -465,7 +475,7 @@ namespace FlyDisk.Engine
                 }
 
                 // 失败就抛：调用方保留这一批脏块，稍后重试。
-                _raw.Write(runOffset, run, 0, runBytes);
+                SourceWrite(runOffset, run, 0, runBytes);
 
                 for (int i = 0; i < runBlocks; i++)
                 {
@@ -564,6 +574,58 @@ namespace FlyDisk.Engine
         public bool WaitForIdle(int timeoutMs)
         {
             return _idle.Wait(timeoutMs);
+        }
+
+        #endregion
+
+        #region 源盘 I/O 计时（W8.1 P0）
+
+        /// <summary>累计回源读的次数（合并读算一次）</summary>
+        public long SourceReadsTotal => Interlocked.Read(ref _sourceReads);
+
+        /// <summary>累计回源读的字节数</summary>
+        public long SourceReadBytesTotal => Interlocked.Read(ref _sourceReadBytes);
+
+        /// <summary>累计源盘写的次数（写回批次按"连续段"计）</summary>
+        public long SourceWritesTotal => Interlocked.Read(ref _sourceWrites);
+
+        /// <summary>累计源盘写的字节数</summary>
+        public long SourceWriteBytesTotal => Interlocked.Read(ref _sourceWriteBytes);
+
+        /// <summary>回源读的平均微秒数</summary>
+        public double AverageSourceReadMicroseconds => AverageMicroseconds(ref _sourceReadTicks, SourceReadsTotal);
+
+        /// <summary>源盘写的平均微秒数</summary>
+        public double AverageSourceWriteMicroseconds => AverageMicroseconds(ref _sourceWriteTicks, SourceWritesTotal);
+
+        private static double AverageMicroseconds(ref long ticksField, long count)
+        {
+            if (count <= 0) return 0;
+            return Interlocked.Read(ref ticksField) * 1_000_000.0 / Stopwatch.Frequency / count;
+        }
+
+        /// <summary>
+        /// 回源读的**唯一出口**：顺带记次数、字节与耗时。
+        /// 走一个包一层的方法而不是到处写 Stopwatch，是为了让"有没有漏掉某个 _raw.Read 调用点"
+        /// 这件事在代码搜索上是可验证的（全文件只在这里碰 _raw.Read）。
+        /// </summary>
+        private void SourceRead(long byteOffset, byte[] buffer, int bufferOffset, int count)
+        {
+            long begin = Stopwatch.GetTimestamp();
+            _raw.Read(byteOffset, buffer, bufferOffset, count);
+            Interlocked.Add(ref _sourceReadTicks, Stopwatch.GetTimestamp() - begin);
+            Interlocked.Add(ref _sourceReadBytes, count);
+            Interlocked.Increment(ref _sourceReads);
+        }
+
+        /// <summary>源盘写的唯一出口（与 <see cref="SourceRead"/> 同一口径）</summary>
+        private void SourceWrite(long byteOffset, byte[] data, int dataOffset, int count)
+        {
+            long begin = Stopwatch.GetTimestamp();
+            _raw.Write(byteOffset, data, dataOffset, count);
+            Interlocked.Add(ref _sourceWriteTicks, Stopwatch.GetTimestamp() - begin);
+            Interlocked.Add(ref _sourceWriteBytes, count);
+            Interlocked.Increment(ref _sourceWrites);
         }
 
         #endregion
@@ -683,7 +745,7 @@ namespace FlyDisk.Engine
             if (readable > 0)
             {
                 // 一次源读：本地形态 = 一次 ReadFile，远端形态 = 一次协议往返
-                _raw.Read(runStart * BlockSize, _readBuffer, 0, readable * BlockSize);
+                SourceRead(runStart * BlockSize, _readBuffer, 0, readable * BlockSize);
 
                 for (int i = 0; i < readable; i++)
                 {
@@ -725,7 +787,7 @@ namespace FlyDisk.Engine
                 int blocks = (int)Math.Min(wholeBlocks - startBlock, Math.Min(_readAroundBlocks, MaxMergedBlocks));
                 if (blocks <= 0) return;
 
-                _raw.Read(startBlock * BlockSize, _readBuffer, 0, blocks * BlockSize);
+                SourceRead(startBlock * BlockSize, _readBuffer, 0, blocks * BlockSize);
                 for (int i = 0; i < blocks; i++)
                 {
                     _cache.SetBlockL1Only(startBlock + i, _readBuffer, i * BlockSize);
@@ -760,14 +822,14 @@ namespace FlyDisk.Engine
             long remaining = Size - offset;
             if (remaining >= BlockSize)
             {
-                _raw.Read(offset, buffer, 0, BlockSize);
+                SourceRead(offset, buffer, 0, BlockSize);
                 return true;
             }
 
             // 盘容量不是 4KB 整数倍时，最后那一块只有一部分在盘上：多出来的部分补零、且不回填
             Array.Clear(buffer);
             if (remaining <= 0) return false;
-            _raw.Read(offset, buffer, 0, (int)remaining);
+            SourceRead(offset, buffer, 0, (int)remaining);
             return false;
         }
 
@@ -935,7 +997,7 @@ namespace FlyDisk.Engine
                 // ① 先落盘（写透传，不经缓存）
                 try
                 {
-                    _raw.Write(offset, data, 0, data.Length);
+                    SourceWrite(offset, data, 0, data.Length);
                 }
                 catch
                 {

@@ -149,6 +149,18 @@ namespace FlyDisk.Models
         /// </summary>
         public bool AllowRiskBypass { get; set; }
 
+        /// <summary>
+        /// **隐藏开关（W8.1）**：是否启用并行 target 外壳 <c>ScsiParallelTarget</c>。
+        ///
+        /// 默认 false ⇒ 命令队列仍由库的 <c>SCSITarget</c> 管（单 worker、与 W7 及以前逐行一致）。
+        /// 打开后走 FlyDisk 自己的外壳：**P0 阶段仍是单 worker + 严格 FIFO，读写行为不变**，
+        /// 只额外记录"排队等了多久 / 执行花了多久"，用来把端到端时延拆成"运输 / 排队 / 执行"三段。
+        ///
+        /// 界面不提供入口，只能手改 config.json（与 <see cref="AllowRiskBypass"/> 同一口径）；
+        /// 会话启动时读一次，运行中改不生效。P1 起这条开关还会同时打开"读路径出锁 + 源盘并发 I/O"。
+        /// </summary>
+        public bool ParallelTarget { get; set; }
+
         // ===== 目标设备（iSCSI target）=====
 
         /// <summary>目标 IQN（发起程序里看到的目标名）</summary>

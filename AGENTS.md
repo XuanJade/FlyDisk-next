@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门代码已落地（168/168），6 条真机用例待跑；之后进入 W8.1。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交（P0 之前的静态测试 168/168）；W8.1 并行 target 的 P0（可观测外壳 + 源盘计时 + 基准脚本）已落地（181/181）；W8.1 P1/P2 见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -27,7 +27,7 @@
 | 层 | 命名空间 | 主要内容 |
 |---|---|---|
 | 界面层 | `FlyDisk` | `Form1`（启停/状态栏/菜单/日志/L2 预检）、`Settings`、`Inspector`、`RemoteForm`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program` |
-| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`RemotePeer`/`RemoteProtocol`、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate` |
+| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`RemotePeer`/`RemoteProtocol`、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1） |
 | 模型层 | `FlyDisk.Models` | `DiskConfig`/`DiskModeConfig`/`CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
 | 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
 | 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
@@ -52,7 +52,7 @@
   ① 对克隆盘每个卷刷 `FlushFileBuffers`（`CloneVolumeFlush`；卷路径来自 `VolumeOccupancy.GetVolumePaths`）；
   ② 刷后看 `CachedPhysicalDisk.WriteSectorsTotal` 在 **600 ms** 静默窗口是否增长，最多 3 轮。
   拿不到卷句柄/刷写失败/超时（30 s）/窗口内仍在写 ⇒ **拒绝停止**（`StopFailureKind.VolumeBusy`，target/会话/盘全在，一个字节未动）；用户等写盘结束或走「强制停止」。
-  **强制停止一律落脏账本**（`StopCore(forceDirtyLedger:true)`），分支框加 ⚠️ 丢数据警告；**关机**只尽力刷（2 s 预算、不拒绝），刷不干净落脏账本；**启动失败清理** `Stop(verifyVolumes:false)` 不跑此门。纯判定在 `CloneVolumeStopGate.IsQuiet` / `DecideStoppedLedger`，有直接测试（当前 168/168 通过，含 W8.0 新增 18 项）。**真机 6 条用例尚未跑**，见 `docs/W8.0_停止安全门_施工计划.md` §6；跑通后才算 W8.0 完成。
+  **强制停止一律落脏账本**（`StopCore(forceDirtyLedger:true)`），分支框加 ⚠️ 丢数据警告；**关机**只尽力刷（2 s 预算、不拒绝），刷不干净落脏账本；**启动失败清理** `Stop(verifyVolumes:false)` 不跑此门。纯判定在 `CloneVolumeStopGate.IsQuiet` / `DecideStoppedLedger`，有直接测试（W8.0 新增 18 项）。**真机 6 条用例尚未跑**，见 `docs/W8.0_停止安全门_施工计划.md` §6；跑通后才算 W8.0 完成。
 - **脏账本不碰容器**：`CommitLedger(Dirty)` 只写 `index.bin`，不 Flush、不 Dispose 容器（可能仍有命令写容器）。
 - **停止失败 → 三分支**：检查占用/强制停止/确认；失败原因区分登出失败、另有发起程序连接、在途未结束、**VolumeBusy**。设备忙 `0xEFFF0040` 是 Windows 因占用拒绝移除设备，不是登出 API 坏；分支框先扫克隆盘占用（最多 3 个进程），完整清单落日志。扫描覆盖**裸卷** `\Device\HarddiskVolumeN` 与**裸盘** `\Device\HarddiskN\DRN`；不自动杀进程。W3 守卫**绝不探测克隆盘**（探测前跳过源盘/克隆盘，`Interlocked` 单飞），否则每 2 秒一份裸盘句柄会让停止一直设备忙。
 - **占用查询**：菜单入口，只列联机盘；进度可取消；结果只读可复制。实现 `Engine/HandleScan/`（Handle2，MIT）+ `Engine/VolumeOccupancy.cs`；只对 File 类型句柄查名字，跳过本进程。
@@ -114,6 +114,13 @@
 - **未做**：运行中切换立即重启会话；设置页 L1/L2 调参只读化（极速由 policy 覆盖）。阈值：安全取 config；极速固定；`DeferredWindowMs` 夹 [500,10000]；`JournalEnabled` 只在极速+本次 L2+勾选时有效。`SchemaVersion` 不升（加法字段）。
 - 设计见 `docs/双模式设计_安全与极速.md`。
 
+### 2.8 并行 target（W8.1，进行中）
+
+- **开关**：`config.json` 的隐藏项 `ParallelTarget`（默认 false，界面不提供，会话启动时读一次）。false ⇒ 命令队列由库的 `SCSITarget` 管，与 W7 及以前逐行一致；true ⇒ 走 `ScsiParallelTarget`。
+- **P0（已落地）**：外壳与库的队列**同构**（单 worker、严格 FIFO），读写行为不变，只多记"排队等了多久 / 执行花了多久"；停止时在 `debug-security.log` 落一行 `[W8.1 perf]`（含回源次数/字节/均耗时）。用 `w81_bench.ps1` 做 QD 扫描、与 diskspd 端到端时延对照，回答"154 µs 里有多少是我们的层"。
+- **已知的坑**：`ISCSITarget.WriteCacheEnabled` 的 setter 只认内部的 `VirtualSCSITarget`（`as` 转换失败即静默空操作）。包了外壳以后必须**直接设内层**，否则极速模式做 RAM 写回却告诉 Windows `WCE=0`，FLUSH 不再被当回事（丢数据级别）。有回归测试。
+- **P1/P2 计划**（读路径三分相、源盘 OVERLAPPED 通道、命中快路内联）见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**，尤其 hazard 表（写等读/读等写/写代次）与"注销路径绝不取 `_ioLock`"。
+
 ---
 
 ## 三、目录结构（实际）
@@ -122,7 +129,7 @@
 D:\机械增压\FlyDisk\
 ├── AGENTS.md / TODO.md / README.md / THIRD-PARTY-NOTICES.md / LICENSE
 ├── 原理演示.html
-├── repro_bigread.py / smoke_stress.py / smoke_dual.py / smart_probe.cs / volume_lock_probe.py
+├── repro_bigread.py / smoke_stress.py / smoke_dual.py / smart_probe.cs / volume_lock_probe.py / w81_bench.ps1
 ├── flydisk_survey.json
 ├── docs/
 │   ├── 双模式设计_安全与极速.md
@@ -130,6 +137,7 @@ D:\机械增压\FlyDisk\
 │   ├── iSCSI克隆盘被判冗余路径_排障记录.md
 │   ├── iSCSI意外断联_分析报告.md
 │   ├── W8.0_停止安全门_施工计划.md
+│   ├── W8.1_并行target_POC_施工计划.md
 │   ├── W6-3_写回日志性能修复_记录.md
 │   ├── README_en.md
 │   ├── res/
@@ -167,7 +175,8 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **168/168**（W8.0 新增 18 项），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **181/181**（W8.0 +18、W8.1 P0 +13），以最新 RESULT 为准。
+- 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
 ### 4.3 单位

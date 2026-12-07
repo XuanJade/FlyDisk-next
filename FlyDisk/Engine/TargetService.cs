@@ -126,6 +126,8 @@ namespace FlyDisk.Engine
 
         private ISCSITarget? _target;
         private ISCSIServer? _server;
+        // W8.1：并行外壳（ParallelTarget=true 时才创建；停止时用它把时延分解写进日志）
+        private ScsiParallelTarget? _targetShim;
         private readonly object _lifecycleLock = new();
         private int _cleanupPending;
 
@@ -468,9 +470,27 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"预热：候选超过 {MaxPreheatBlocks} 块，按 LBA 截断");
             }
 
-            var target = new ISCSITarget(_config.TargetIqn, new List<Disk> { _disk });
             // W6-2（P3）：极速模式写回时向 Windows 报告 WCE=1；安全模式仍是写透传（WCE=0）。
-            target.WriteCacheEnabled = _config.RuntimePolicy?.Write == WritePolicy.Deferred;
+            // ⚠ 必须设在**内层** VirtualSCSITarget 上：ISCSITarget.WriteCacheEnabled 的 setter 只认
+            //    VirtualSCSITarget，外面包了 ScsiParallelTarget 以后它会静默变成空操作——那等于
+            //    我们做 RAM 写回、却告诉 Windows"没有写缓存"，FLUSH 就不再被当回事（丢数据级别）。
+            bool writeBack = _config.RuntimePolicy?.Write == WritePolicy.Deferred;
+            VirtualSCSITarget virtualTarget = new VirtualSCSITarget(new List<Disk> { _disk });
+            virtualTarget.WriteCacheEnabled = writeBack;
+
+            // W8.1：并行外壳默认关闭。P0 阶段它与库的 SCSITarget 同构（单 worker、严格 FIFO），
+            // 只多记"排队等了多久 / 执行花了多久"；命令类型分流、读路径出锁都留给 P1/P2。
+            ScsiParallelTarget? parallelShim = null;
+            SCSITargetInterface scsiTarget = virtualTarget;
+            if (_config.ParallelTarget)
+            {
+                parallelShim = new ScsiParallelTarget(virtualTarget);
+                scsiTarget = parallelShim;
+                LogService.DebugFile("[W8.1] 并行目标外壳已启用（P0：单 worker + 计时，读写行为不变）");
+            }
+
+            var target = new ISCSITarget(_config.TargetIqn, scsiTarget);
+            target.WriteCacheEnabled = writeBack;
             target.OnStandardInquiry += Target_OnStandardInquiry;
             target.OnUnitSerialNumberInquiry += Target_OnUnitSerialNumberInquiry;
             target.OnAuthorizationRequest += Target_OnAuthorizationRequest;
@@ -479,6 +499,7 @@ namespace FlyDisk.Engine
             var server = new ISCSIServer();
             // 先登记所有者：Start 部分成功后抛异常时，StopCore 也能关闭监听器。
             _target = target;
+            _targetShim = parallelShim;
             _server = server;
             server.OnLogEntry += Server_OnLogEntry;
             server.AddTarget(target);
@@ -958,6 +979,10 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"停止 iSCSI 服务端时出错（继续收尾）：{ex.Message}");
             }
 
+            // W8.1：把本次会话的时延分解写一行（开关关着时至少给出回源统计）。
+            // 放在这里：target 已停、不会再有新命令，而 _disk 还没 Close、计数仍然有效。
+            LogParallelSummary();
+
             // ② 立刻关上 LUN 后端：库里 target 的命令队列**没有排空手段**，队列尾巴上的命令会在
             //    下面几步（关句柄、写账本）之后才被执行。让它们撞上"目标已停止"的 IO 错误，
             //    比让它们碰到已释放的句柄（ObjectDisposedException 会把工作线程带走）安全得多。
@@ -981,6 +1006,7 @@ namespace FlyDisk.Engine
 
             _server = null;
             _target = null;
+            _targetShim = null;
             _disk = null;
             _cache = null;
 
@@ -1838,6 +1864,48 @@ namespace FlyDisk.Engine
 
             // 手动模式允许用户断开后再连；下一次登录要重新检查（上一次可能已把克隆盘联机）。
             if (!_config.EnableAutoIscsiLogin) Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
+        }
+
+        /// <summary>
+        /// 【W8.1 P0】停止时把本次会话的时延分解写一行诊断日志。
+        ///
+        /// 三个数是判断"瓶颈在哪"的全部依据：
+        /// * **排队均** —— 发起端压进来之后、我们开始处理之前等了多久。QD1 时应接近 0；
+        ///   它大说明 worker 忙不过来（并行化的收益就在这）。
+        /// * **执行均** —— 从开始处理到出结果，含缓存查找、拷贝与回源。与"排队"分开看，
+        ///   才知道慢在"我们的层"还是"没轮到"。
+        /// * **回源均** —— 其中真正花在物理盘上的部分。执行均 ≈ 缓存工作 + 回源均×回源占比。
+        ///
+        /// 与 diskspd 的端到端时延对照：端到端 − 执行均 ≈ TCP 回环 + PDU 编解码 + 发送线程 + 发起端。
+        /// 这个差值决定了 P2（内联快路）能把 QD1 压到多少。
+        /// </summary>
+        private void LogParallelSummary()
+        {
+            ScsiParallelTarget? shim = _targetShim;
+            CachedPhysicalDisk? disk = _disk;
+            if (shim == null && disk == null) return;
+
+            try
+            {
+                string commands = shim == null
+                    ? "命令统计：未启用并行外壳（ParallelTarget=false）"
+                    : $"命令 {shim.CommandCount} 条：排队均 {shim.AverageQueueWaitMicroseconds:F1} µs" +
+                      $"（峰值队列 {shim.PeakQueueDepth}），执行均 {shim.AverageExecMicroseconds:F1} µs";
+
+                string source = disk == null
+                    ? string.Empty
+                    : $"；回源 {disk.SourceReadsTotal} 次 共 {disk.SourceReadBytesTotal / 1048576.0:F1} MiB" +
+                      $"，均 {disk.AverageSourceReadMicroseconds:F1} µs" +
+                      $"；写源 {disk.SourceWritesTotal} 次 共 {disk.SourceWriteBytesTotal / 1048576.0:F1} MiB" +
+                      $"，均 {disk.AverageSourceWriteMicroseconds:F1} µs";
+
+                LogService.DebugFile($"[W8.1 perf] {commands}{source}");
+            }
+            catch (Exception ex)
+            {
+                // 诊断失败绝不影响停止
+                LogService.DebugFile($"停止：写并行统计时出错（已忽略）：{ex.Message}");
+            }
         }
 
         /// <summary>库自己的日志：只落盘 Information 及以上（Warning/Error/Critical/Information）。
