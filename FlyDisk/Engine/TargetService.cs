@@ -305,11 +305,8 @@ namespace FlyDisk.Engine
             // 诊断开关（逐笔高频痕迹是否落盘）必须在引擎起来之前设定
             LogService.TraceFileLoggingEnabled = _config.TraceFileLogging;
 
-            // 走到这里才动系统状态：脱机 + 独占打开。
-            // 只有“极速 + 掉电保护”才允许源盘写缓存吸收后台刷盘；安全模式 / 无日志仍写穿。
-            CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
-            bool sourceWriteThrough = policy.Write != WritePolicy.Deferred || !policy.JournalEnabled;
-            PhysicalDiskHandle device = PhysicalDiskHandle.Open(target.DiskNumber, sourceWriteThrough);
+            // 走到这里才动系统状态：脱机 + 独占打开
+            PhysicalDiskHandle device = PhysicalDiskHandle.Open(target.DiskNumber);
             _device = device;   // 先登记：异常路径上 StopCore 要靠它把盘恢复原状
 
             // 会话起点读一次 SMART（此时盘已脱机、没有别人能写它）；停服时再读一次做活性对账

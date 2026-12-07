@@ -139,26 +139,20 @@ namespace FlyDisk.Engine
     /// 线程前提：读写的调用方是库的 target 工作线程（<c>SCSITarget</c> 每个 target 一个后台线程串行执行命令），
     /// 本类因此共用一个文件指针、不做加锁——**若将来把 IO 并发化，这里必须改成按偏移读写**。
     /// </summary>
-    public sealed class PhysicalDiskHandle : IDisposable, IBlockSource, IBlockSourceFlush
+    public sealed class PhysicalDiskHandle : IDisposable, IBlockSource
     {
         /// <summary>单次 ReadFile/WriteFile 的字节上限（1MB）。与大库 PhysicalDisk 取同一口径，避开设备/驱动对单次搬运量的隐式上限</summary>
         private const int MaxTransferBytes = 1024 * 1024;
 
         private SafeFileHandle? _handle;
-        private readonly bool _writeThrough;
 
-        private PhysicalDiskHandle(int diskNumber, PhysicalDiskInfo info, SafeFileHandle handle, bool wasOnline,
-            bool writeThrough)
+        private PhysicalDiskHandle(int diskNumber, PhysicalDiskInfo info, SafeFileHandle handle, bool wasOnline)
         {
             DiskNumber = diskNumber;
             Info = info;
             _handle = handle;
             WasOnline = wasOnline;
-            _writeThrough = writeThrough;
         }
-
-        /// <summary>本句柄是否以 <c>FILE_FLAG_WRITE_THROUGH</c> 打开（安全模式为 true）。</summary>
-        public bool IsWriteThrough => _writeThrough;
 
         /// <summary>物理盘号</summary>
         public int DiskNumber { get; }
@@ -266,12 +260,7 @@ namespace FlyDisk.Engine
         /// 盘已经脱机时直接接管（不"先联机再脱机"）——这正是崩溃/强杀/断电后重新启动本程序的路径。
         /// </summary>
         /// <exception cref="IOException">脱机失败或无法独占打开</exception>
-        /// <param name="writeThrough">
-        /// 是否用 <c>FILE_FLAG_WRITE_THROUGH</c> 打开。安全模式 / 无日志的极速模式 = true；
-        /// **极速 + 掉电保护** = false：让硬盘/桥的写缓存吸收后台刷盘，FUA / 停止时由
-        /// <see cref="Flush"/> + <c>wb.journal</c> 重放兜底。
-        /// </param>
-        public static PhysicalDiskHandle Open(int diskNumber, bool writeThrough = true)
+        public static PhysicalDiskHandle Open(int diskNumber)
         {
             PhysicalDiskInfo info = Probe(diskNumber);
             bool wasOnline = info.IsOnline;
@@ -297,7 +286,7 @@ namespace FlyDisk.Engine
                 }
             }
 
-            SafeFileHandle? handle = TryOpenExclusive(diskNumber, writeThrough, out int exclusiveError);
+            SafeFileHandle? handle = TryOpenExclusive(diskNumber, out int exclusiveError);
             if (handle == null)
             {
                 // 拿不到独占就**拒绝启动**、绝不降级（见 AGENTS.md §2.1：独占是硬不变量）：
@@ -310,9 +299,8 @@ namespace FlyDisk.Engine
             }
 
             LogService.DebugFile($"磁盘 {diskNumber} 已脱机并打开（原状态：{(wasOnline ? "联机" : "脱机（接管）")}，" +
-                                 $"{info.BytesPerSector} B/扇区，{info.SizeBytes} 字节，" +
-                                 $"{(writeThrough ? "写透传" : "写回缓存（FUA/停止时刷盘）")}）");
-            return new PhysicalDiskHandle(diskNumber, info, handle, wasOnline, writeThrough);
+                                 $"{info.BytesPerSector} B/扇区，{info.SizeBytes} 字节，写透传）");
+            return new PhysicalDiskHandle(diskNumber, info, handle, wasOnline);
         }
 
         /// <summary>
@@ -349,7 +337,7 @@ namespace FlyDisk.Engine
             }
 
             LogService.DebugFile($"磁盘 {diskNumber} 已脱机并**只读**打开（原状态：{(wasOnline ? "联机" : "脱机（接管）")}）");
-            return new PhysicalDiskHandle(diskNumber, info, handle, wasOnline, writeThrough: false);
+            return new PhysicalDiskHandle(diskNumber, info, handle, wasOnline);
         }
 
         /// <summary>
@@ -668,15 +656,6 @@ namespace FlyDisk.Engine
                 }
                 done += chunk;
             }
-        }
-
-        /// <summary>把该句柄的写缓存刷到介质。写穿句柄上是空操作；写回句柄用于 FUA / 停止加速。</summary>
-        public void Flush()
-        {
-            if (_writeThrough) return;
-            SafeFileHandle handle = _handle ?? throw new ObjectDisposedException(nameof(PhysicalDiskHandle));
-            if (!FlushFileBuffers(handle))
-                throw new IOException($"刷新源盘写缓存失败（错误 {Marshal.GetLastWin32Error()}）：{LastErrorText()}");
         }
 
         #endregion
@@ -1185,9 +1164,6 @@ namespace FlyDisk.Engine
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool WriteFile(SafeFileHandle hFile, IntPtr lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool FlushFileBuffers(SafeFileHandle hFile);
-
         /// <summary>独占打开的重试次数与间隔（毫秒）：给系统一点时间把手放开</summary>
         private const int ExclusiveOpenAttempts = 4;
         private const int ExclusiveOpenRetryMs = 400;
@@ -1196,12 +1172,12 @@ namespace FlyDisk.Engine
         /// 尝试**独占**打开（<c>FILE_SHARE_NONE</c>）：失败就等一拍再试，最多 <see cref="ExclusiveOpenAttempts"/> 次。
         /// 返回 null 表示始终没拿到（调用方**拒绝启动、不降级**），并把最后一次错误码写进 <paramref name="lastError"/>。
         /// </summary>
-        private static SafeFileHandle? TryOpenExclusive(int diskNumber, bool writeThrough, out int lastError)
+        private static SafeFileHandle? TryOpenExclusive(int diskNumber, out int lastError)
         {
             lastError = 0;
             for (int attempt = 1; attempt <= ExclusiveOpenAttempts; attempt++)
             {
-                SafeFileHandle handle = CreateDiskHandle(diskNumber, FileAccess.ReadWrite, FileShare.None, writeThrough);
+                SafeFileHandle handle = CreateDiskHandle(diskNumber, FileAccess.ReadWrite, FileShare.None, writeThrough: true);
                 if (!handle.IsInvalid)
                 {
                     if (attempt > 1)
