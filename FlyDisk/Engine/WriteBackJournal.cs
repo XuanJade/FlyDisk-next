@@ -188,7 +188,7 @@ namespace FlyDisk.Engine
         /// 重放日志：把每条记录写到源盘，并让调用方作废对应的缓存块（L1/L2 可能还是旧值）。
         /// 返回重放的块数。重放成功后把日志截回只有文件头——调用前源盘写入必须已成功。
         /// </summary>
-        public int Replay(IBlockSource source, Action<long, int> invalidateCache)
+        public int Replay(IBlockSource source, Action<long, int> invalidateCache, Action? flush = null)
         {
             if (source.SizeBytes != _diskSize)
                 throw new InvalidDataException(Locale.T("engine.journal.badHeader", _stream.Name));
@@ -238,7 +238,11 @@ namespace FlyDisk.Engine
                 replayedBlocks += blockCount;
             }
 
-            // 有效记录已全部写到源盘：日志可以整体清空（含崩溃留下的半条尾巴）。
+            // 有效记录已全部写到源盘：先让写回句柄把源盘缓存刷到介质，**再**清空日志。
+            // 顺序反过来会在“数据还在硬盘缓存、日志已删”的窗口里断电，导致已确认写丢失。
+            if (replayedBlocks > 0) flush?.Invoke();
+
+            // 日志可以整体清空（含崩溃留下的半条尾巴）。
             // 若在“写源盘之后、截断之前”再次崩溃，下次重放同一批块是幂等的。
             if (_stream.Length != HeaderSize)
             {

@@ -45,6 +45,20 @@ namespace FlyDisk.Engine
     }
 
     /// <summary>
+    /// 可显式刷源的块源（目前只有本地物理盘）：写回模式下源盘句柄可能不再带
+    /// <c>FILE_FLAG_WRITE_THROUGH</c>，把数据留在硬盘/桥的写缓存里；FUA、SYNCHRONIZE CACHE
+    /// 与停止加速时必须调用 <see cref="Flush"/> 把缓存真正落介质。
+    /// </summary>
+    internal interface IBlockSourceFlush
+    {
+        /// <summary>true = 源句柄本身已经写穿，额外 Flush 没有意义（安全模式）。</summary>
+        bool IsWriteThrough { get; }
+
+        /// <summary>把该源句柄的写缓存刷到介质；失败抛 IOException。</summary>
+        void Flush();
+    }
+
+    /// <summary>
     /// 块源的"身份与形状"——**缓存层需要的全部信息，不含读写能力**。
     ///
     /// 本地从 <see cref="PhysicalDiskInfo"/> 构造；远端从协议握手结果构造（对端把这同样的几项报过来）。

@@ -99,6 +99,9 @@ namespace FlyDisk.Engine
         private volatile bool _flushStop;
         private readonly WriteBackJournal? _journal;
         private readonly bool _journalReplayed;
+        // 本地物理盘才有：写回模式下句柄可能不带 WRITE_THROUGH，FUA / 停止时要显式刷源盘缓存。
+        private readonly IBlockSourceFlush? _sourceFlush;
+        private readonly bool _sourceBuffered;
         private volatile bool _journalFaulted;
         private long _writeBackFlushes;
         private long _writeBackReads;
@@ -114,6 +117,8 @@ namespace FlyDisk.Engine
             _raw = raw;
             _cache = cache;
             BlockSize = blockSize;
+            _sourceFlush = raw as IBlockSourceFlush;
+            _sourceBuffered = _sourceFlush != null && !_sourceFlush.IsWriteThrough;
             _readAround = policy.ReadAround;
             _readAroundBlocks = Math.Max(0, policy.ReadAroundBlocks);
             // 块可以大到 1 MiB：合并上限至少装得下一块，否则这类配置会退化成"永远不合并"
@@ -139,7 +144,8 @@ namespace FlyDisk.Engine
                     try
                     {
                         replayed = journal.Replay(raw,
-                            (firstBlock, blockCount) => cache.InvalidateRange(firstBlock, blockCount));
+                            (firstBlock, blockCount) => cache.InvalidateRange(firstBlock, blockCount),
+                            _sourceBuffered ? _sourceFlush!.Flush : null);
                     }
                     catch
                     {
@@ -229,6 +235,8 @@ namespace FlyDisk.Engine
                     if (_writeBack != null && WritesBlocked)
                         throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
                     FlushAllLocked();
+                    FlushSourceLocked();
+                    ResetJournalIfDrained();
                 }
             }
             finally
@@ -267,6 +275,8 @@ namespace FlyDisk.Engine
                     long firstBlock = byteStart / BlockSize;
                     long lastBlock = (byteEnd - 1) / BlockSize;
                     FlushRangeLocked(firstBlock, lastBlock);
+                    FlushSourceLocked();
+                    ResetJournalIfDrained();
                 }
             }
             finally
@@ -309,7 +319,11 @@ namespace FlyDisk.Engine
             {
                 try
                 {
-                    lock (_ioLock) FlushAllLocked();
+                    lock (_ioLock)
+                    {
+                        FlushAllLocked();
+                        FlushSourceLocked();
+                    }
                     failures = 0;
                 }
                 catch (Exception ex)
@@ -326,6 +340,27 @@ namespace FlyDisk.Engine
 
                     failures++;
                     LogService.DebugFile($"写回 drain 第 {failures} 次失败（仍剩 {buffer.Count} 块）：{ex.Message}");
+                    Thread.Sleep(1000);
+                }
+            }
+
+            // 写回句柄可能把数据留在硬盘/桥缓存里：日志截断前必须先把源盘缓存刷到介质。
+            while (true)
+            {
+                try
+                {
+                    lock (_ioLock) FlushSourceLocked();
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (WritesBlocked)
+                    {
+                        LogService.DebugFile($"写回 drain：刷源盘缓存失败且写路径已冻结，跳过：{ex.Message}");
+                        break;
+                    }
+                    failures++;
+                    LogService.DebugFile($"写回 drain 刷源盘缓存第 {failures} 次失败（重试）：{ex.Message}");
                     Thread.Sleep(1000);
                 }
             }
@@ -378,6 +413,18 @@ namespace FlyDisk.Engine
                     Thread.Sleep(1);
                 }
             }
+        }
+
+        /// <summary>写回模式：把源盘句柄的缓存刷到介质（写穿模式空操作）。调用方持有 _ioLock。</summary>
+        private void FlushSourceLocked()
+        {
+            if (_sourceBuffered) _sourceFlush!.Flush();
+        }
+
+        /// <summary>缓冲已空且源盘已刷：日志可以截断（下次启动不再重放）。</summary>
+        private void ResetJournalIfDrained()
+        {
+            if (_journal != null && _writeBack != null && _writeBack.Count == 0) _journal.Reset();
         }
 
         /// <summary>把当前全部脏块按 LBA 顺序分批写完；源写失败时抛异常，未写的块保留。</summary>
@@ -490,8 +537,9 @@ namespace FlyDisk.Engine
                 index += runBlocks;
             }
 
-            // 全部脏块都已落盘：日志只用于崩溃恢复，可以截断。源写失败会提前抛出，不会走到这里。
-            if (_journal != null && _writeBack!.Count == 0) _journal.Reset();
+            // 写穿源：源写成功即已介质化，全部脏块落盘后可以截断日志。
+            // 写回源：数据可能还在硬盘/桥缓存，日志必须留到 FUA / 停止时 FlushSourceLocked 成功之后。
+            if (!_sourceBuffered && _journal != null && _writeBack!.Count == 0) _journal.Reset();
         }
 
         /// <summary>拼整块用：L1 有就用 L1，否则从源读一整块（盘尾残块补零）。</summary>
@@ -830,6 +878,8 @@ namespace FlyDisk.Engine
                 _journal.Length + (long)prepared.Count * BlockSize + 24 > WriteBackJournal.MaxJournalBytes)
             {
                 FlushAllLocked();
+                FlushSourceLocked();
+                _journal.Reset();
             }
 
             // 阶段 2：先为每块生成**最终整块数据**（不改动共享的旧缓冲），再写日志，最后才入表。
