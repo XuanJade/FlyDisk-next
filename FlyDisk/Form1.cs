@@ -1152,7 +1152,7 @@ namespace FlyDisk
                 Session? session = _sessions.Find(s => s.IsRemote);
                 if (session != null && session.Engine.IsRunning)
                 {
-                    EngineResult stopped = await Task.Run(session.Engine.Stop);
+                    EngineResult stopped = await Task.Run(() => session.Engine.Stop());
                     if (stopped.Ok) _sessions.Remove(session);
                     else Log(Locale.T("main.log.stopLocalFailed", stopped.Message));
                 }
@@ -1927,7 +1927,7 @@ namespace FlyDisk
         {
             foreach (Session session in started)
             {
-                (bool ok, string error) = await StopEngineWithRetryAsync(session.Engine);
+                (bool ok, string error) = await StopEngineWithRetryAsync(session.Engine, verifyVolumes: false);
                 if (ok) continue;
 
                 // 这块盘已经在启动流程里被脱机，停止失败时它仍是脱机的
@@ -2569,13 +2569,18 @@ namespace FlyDisk
         /// 拒掉）。<c>Disconnect</c> 本身是幂等的（登出没成功就留着会话，下次调用再试），所以这里只要按节拍
         /// 把"再试一次"做够次数，登出通常在下一次就成功了。
         /// </summary>
+        /// <param name="verifyVolumes">
+        /// 是否跑 W8.0 的"克隆卷写空确认"。**启动失败清理传 false**：那时用户还没开始用这块盘，
+        /// 清理不能被"卷上还在写"挡住（否则"全成或全不成"会退化成"停不下来"）。
+        /// </param>
         /// <returns>停下来了返回 (true, 空串)；否则 (false, 最后一次错误)</returns>
-        private async Task<(bool ok, string error)> StopEngineWithRetryAsync(TargetService engine)
+        private async Task<(bool ok, string error)> StopEngineWithRetryAsync(TargetService engine,
+            bool verifyVolumes = true)
         {
             string error = string.Empty;
             for (int attempt = 1; attempt <= CloneRetryStopAttempts; attempt++)
             {
-                EngineResult stopped = await Task.Run(engine.Stop);
+                EngineResult stopped = await Task.Run(() => engine.Stop(verifyVolumes));
                 if (stopped.Ok) return (true, string.Empty);
 
                 error = stopped.Message;   // 被拒（例如会话还没登出去）⇒ 等一拍再来
@@ -2605,7 +2610,14 @@ namespace FlyDisk
                 {
                     if (!session.Engine.IsRunning) continue;
 
-                    EngineResult stopped = await Task.Run(session.Engine.Stop);
+                    // W8.0：停止前要先确认这块盘上的卷已经写空——刷几百 MB 脏页会花几秒，
+                    // 先说一句，免得用户以为按钮卡住了。
+                    if (!remoteSession && session.Disk != null)
+                    {
+                        Log(Locale.T("main.log.stopChecking", DiskText.Short(session.Disk.DiskNumber)));
+                    }
+
+                    EngineResult stopped = await Task.Run(() => session.Engine.Stop());
                     if (!stopped.Ok)
                     {
                         // **每块失败盘各问一次**：能正常停的就正常停，用户还需要知道是哪块盘出了问题
@@ -2625,6 +2637,11 @@ namespace FlyDisk
                     stoppedCount++;
                     if (session.Disk != null && !remoteSession)
                     {
+                        if (session.Engine.LastStopFlushMs > 0)
+                        {
+                            Log(Locale.T("main.log.stopQuiet", DiskText.Short(session.Disk.DiskNumber),
+                                session.Engine.LastStopFlushMs));
+                        }
                         Log(Locale.T("main.log.stopLedger", DiskText.Full(session.Disk, forceOffline: true),
                             LedgerText(session.Engine.LastLedgerCommit)));
                     }
@@ -2714,6 +2731,12 @@ namespace FlyDisk
                 ? Locale.T("stop.branch.remoteTarget", reason)
                 : Dialogs.DiskLine(DiskText.Full(session.Disk, forceOffline: true), reason);
             if (holders.Length > 0) head += "\r\n" + holders;
+
+            // W8.0：卷还没写完 / 写不完时，「强制停止」会丢掉尚未写进盘的数据——必须在用户选之前说清楚。
+            if (failed.FailureKind == StopFailureKind.VolumeBusy)
+            {
+                head += "\r\n" + Locale.T("stop.fail.volumeBusyForceWarn");
+            }
 
             int choice = Dialogs.Choose(this, Locale.T("stop.branch.title"),
                 Dialogs.Body(head, Locale.T("stop.branch.options"), Locale.T("stop.branch.choose")),
@@ -2840,6 +2863,8 @@ namespace FlyDisk
                 StopFailureKind.ExternalConnections =>
                     Locale.T("stop.fail.connectionsDetail", failed.Connections),
                 StopFailureKind.InFlightBusy => Locale.T("stop.fail.inflightDetail"),
+                // W8.0：原因里已经带着"哪块盘 / 多快 / 为什么"，界面不必再翻一遍
+                StopFailureKind.VolumeBusy => failed.Message,
                 _ => failed.Message,
             };
         }
