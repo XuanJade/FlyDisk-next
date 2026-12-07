@@ -179,7 +179,34 @@ D:\机械增压\FlyDisk\
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
-### 4.3 单位
+### 4.3 Git / 两个仓库 / PR
+
+**三个 remote，不要混：**
+
+| remote | URL | 用途 |
+|---|---|---|
+| `origin` | `https://github.com/XuanJade/FlyDisk-next.git` | 主开发仓库；**PR 以它为准** |
+| `hdd` | `https://github.com/XuanJade/HDD-Supercharger.git` | 完整镜像/发布仓库；代码必须与 origin 同一提交 |
+| `upstream` | `https://github.com/youke1686/FlyDisk.git` | 原作者仓库；**只 fetch，不 push** |
+
+- 工作分支固定 `feature/dual-mode`；`main` 是发布/基线。不要在 `main` 上直接开发。
+- **提交前**：`git remote -v` 确认三个 remote；`git status` 确认没有别人的未提交改动；`git fetch origin hdd`。
+- 一个逻辑改动一个提交；提交信息中文，写清“做了什么 / 影响面 / 测试结果”。不要把代码、文档、无关修复混在一个提交。
+- **推送**：
+  ```text
+  git push origin feature/dual-mode
+  git push hdd feature/dual-mode
+  ```
+  两个仓库必须指向同一提交；不要只推一个。
+- **开 PR**（没有 `gh` CLI，用浏览器）：
+  - 主 PR：`https://github.com/XuanJade/FlyDisk-next/compare/main...feature/dual-mode?expand=1`
+  - 镜像 PR：`https://github.com/XuanJade/HDD-Supercharger/compare/main...feature/dual-mode?expand=1`
+  - base=`main`，head=`feature/dual-mode`；标题中文；正文至少写 **改了什么 / 为什么 / 影响面与风险 / 测试命令与结果**。
+  - 只有 origin 的 PR 合并后，才把 `main` 快进到同一提交，再同步 `hdd` 的 `main`；不要长期让两个 main 分叉。
+- **禁止**：`git push upstream`、对 `main` 强推、把未测试的 W8.1 hazard 改动直接合 main。
+- **当前状态**：`feature/dual-mode` 可能领先远端；新窗口先 `git log --oneline origin/feature/dual-mode..HEAD` 看未推送提交，再决定 push/PR。
+
+### 4.4 单位
 
 - 容量 1024 进制标 MiB/GiB/TiB；吞吐 10 进制标 MB/s。检查器读速是 UI 按秒差分（`ReadSectorsTotal` 增量、回源块×4 KiB），窗口 1 秒。
 
