@@ -762,6 +762,16 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
+        /// 只读探测一份完整块（W7 写穿部分写合并用）：先 L1，再 L2；
+        /// **不插入 L1、不记命中统计、不提升 L2 频次**。块不存在就返回 false，调用方退回“整块作废”。
+        /// </summary>
+        public bool TryPeekBlock(long blockIndex, byte[] buffer, int offset)
+        {
+            if (_config.EnableMemoryCache && InternalTryGetBlock(blockIndex, buffer, offset)) return true;
+            return _ssd != null && _ssd.TryRead(blockIndex, buffer, offset, touch: false);
+        }
+
+        /// <summary>
         /// 记一次读块去向（三个出口各调一次）。**只写格 + 自增游标，不做任何减法**——
         /// 被覆盖的那一格原来是什么，写入侧不关心；占比由快照时的整段扫描算出来（见 <see cref="ScanReadOutcome"/>）。
         /// </summary>

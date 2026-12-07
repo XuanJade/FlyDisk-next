@@ -915,6 +915,23 @@ namespace FlyDisk.Engine
                     return;
                 }
 
+                // W7：写穿模式下，残缺块若已在缓存里，先在源写**之前**取出旧整块并打上本次补丁。
+                // 源写成功后再 UpdateBlock；块不在缓存里就不新建，仍按“整块作废”处理（不降命中率）。
+                List<(long BlockIndex, byte[] Data)>? partialMerges = null;
+                for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+                {
+                    long blockStart = blockIndex * BlockSize;
+                    long copyStart = Math.Max(blockStart, offset);
+                    long copyEnd = Math.Min(blockStart + BlockSize, offset + data.Length);
+                    if (copyStart == blockStart && copyEnd == blockStart + BlockSize) continue;
+
+                    var merged = new byte[BlockSize];
+                    if (!_cache.TryPeekBlock(blockIndex, merged, 0)) continue;
+                    Buffer.BlockCopy(data, (int)(copyStart - offset), merged,
+                        (int)(copyStart - blockStart), (int)(copyEnd - copyStart));
+                    (partialMerges ??= new List<(long, byte[])>()).Add((blockIndex, merged));
+                }
+
                 // ① 先落盘（写透传，不经缓存）
                 try
                 {
@@ -947,7 +964,19 @@ namespace FlyDisk.Engine
                     }
                     else
                     {
-                        _cache.InvalidateRange(blockIndex, 1);
+                        // W7：源写前已经拼好的整块直接刷新；没拼到（块不在缓存）才作废。
+                        bool merged = false;
+                        if (partialMerges != null)
+                        {
+                            foreach ((long mergedBlock, byte[] mergedData) in partialMerges)
+                            {
+                                if (mergedBlock != blockIndex) continue;
+                                _cache.UpdateBlock(blockIndex, mergedData, 0);
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) _cache.InvalidateRange(blockIndex, 1);
                     }
                 }
 

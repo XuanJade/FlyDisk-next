@@ -277,6 +277,10 @@
 
 - 写直透物理盘（`FILE_FLAG_WRITE_THROUGH`，不经过系统写缓存）；写后**按块处置**被覆盖的块：整块被完整覆盖的块
   `UpdateBlock` 就地刷新已有副本（只刷已有副本、不占新槽，W1），残缺的首尾块才 `InvalidateRange` 作废。
+- **部分写合并（W7，2026-12-07 落地）**：写穿模式遇到非整块覆盖时，若该块已在 L1/L2，先在源写**之前**
+  用 `CacheService.TryPeekBlock` 取出旧整块、按本次覆盖范围打补丁；源写成功后再 `UpdateBlock` 刷新。
+  块不在缓存里时**不新建**（保持“只刷已有副本”），仍按整块作废。这样 512 B / 非对齐写不再把整块踢出缓存，
+  命中率不降；写回模式由 `WriteBackLocked` 的读-改-写天然覆盖。
 - **极速模式 RAM 写回（W6-2，2026-12-04 落地）**：`CachePolicy.Write == Deferred` 时由 `CachedPhysicalDisk`
   创建 `WriteBackBuffer`（`SortedDictionary<块号, 整块 byte[]>`）：写请求只拼块、**不立即写源**，命令立即返回；
   读路径**先查写回缓冲**，命中即返回，绝不回源。部分写先读旧块（L1 有就用 L1，否则回源一次）再打补丁，
