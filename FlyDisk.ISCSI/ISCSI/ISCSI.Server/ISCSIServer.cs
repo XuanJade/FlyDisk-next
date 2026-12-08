@@ -6,6 +6,7 @@
  */
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -32,6 +33,38 @@ namespace ISCSI.Server
         private ConnectionManager m_connectionManager = new ConnectionManager();
 
         public event EventHandler<LogEntry> OnLogEntry;
+
+        // ===== FlyDisk 增量（W8.1）：热路径日志门禁 + 接收/发送计时 =====
+        //
+        // 为什么要有门禁：上游的 Log(severity, format, args) 是**先 String.Format 再发事件**，
+        // 而每条 PDU 会打 2-3 条 Verbose/Debug。订阅方（FlyDisk）把这些级别全丢弃了，
+        // 但格式化已经发生了——4K 命令路径上这是每命令几微秒的纯浪费。
+        // 把阈值放在这里，低于它的连格式化都不做。
+        /// <summary>低于此级别的日志连格式化都不做（上游默认把 Verbose/Debug 也算上去）。</summary>
+        public Severity MinimumLogSeverity = Severity.Information;
+
+        private long _receiveTicks;
+        private long _receiveCount;
+        private long _sendTicks;
+        private long _sendCount;
+
+        /// <summary>本服务器处理过的 PDU 数（含命令与数据）</summary>
+        public long ReceivedPduCount => Interlocked.Read(ref _receiveCount);
+
+        /// <summary>单个 PDU 从解析到分发完成的平均微秒数</summary>
+        public double AverageReceiveMicroseconds => AverageMicroseconds(ref _receiveTicks, ReceivedPduCount);
+
+        /// <summary>本服务器发出的 PDU 数</summary>
+        public long SentPduCount => Interlocked.Read(ref _sendCount);
+
+        /// <summary>单条响应「组包 + socket.Send」的平均微秒数</summary>
+        public double AverageSendMicroseconds => AverageMicroseconds(ref _sendTicks, SentPduCount);
+
+        private static double AverageMicroseconds(ref long ticksField, long count)
+        {
+            if (count <= 0) return 0;
+            return Interlocked.Read(ref ticksField) * 1_000_000.0 / Stopwatch.Frequency / count;
+        }
 
         /// <summary>
         /// Server needs to be started with Start()
@@ -343,7 +376,12 @@ namespace ISCSI.Server
                         bool valid = ValidateCommandNumbering(pdu, state);
                         if (valid)
                         {
+                            // FlyDisk 增量：把"解析 + 分发"这段单独计时，回答"每命令固定开销里
+                            // 接收线程占多少"（此前只能靠外部推断：exec 12 µs、端到端 35-45 µs）。
+                            long pduBegin = Stopwatch.GetTimestamp();
                             ProcessPDU(pdu, state);
+                            Interlocked.Add(ref _receiveTicks, Stopwatch.GetTimestamp() - pduBegin);
+                            Interlocked.Increment(ref _receiveCount);
                         }
                         else
                         {
@@ -393,7 +431,12 @@ namespace ISCSI.Server
                 }
                 try
                 {
+                    // FlyDisk 增量：组包（GetBytes 的分配 + 拷贝）与 Send 一起计时——
+                    // 发送线程是单线程，这一段就是吞吐上限的直接候选。
+                    long sendBegin = Stopwatch.GetTimestamp();
                     clientSocket.Send(response.GetBytes());
+                    Interlocked.Add(ref _sendTicks, Stopwatch.GetTimestamp() - sendBegin);
+                    Interlocked.Increment(ref _sendCount);
                     Log(Severity.Verbose, "[{0}] Sent response to initator, Operation: {1}, Size: {2}", state.ConnectionIdentifier, response.OpCode, response.Length);
                     if (response is LogoutResponsePDU)
                     {
@@ -429,6 +472,9 @@ namespace ISCSI.Server
 
         public void Log(Severity severity, string message)
         {
+            // FlyDisk 增量：低于阈值的连事件都不发（订阅方本来也会丢弃）
+            if (severity > MinimumLogSeverity) return;
+
             // To be thread-safe we must capture the delegate reference first
             EventHandler<LogEntry> handler = OnLogEntry;
             if (handler != null)
@@ -439,6 +485,9 @@ namespace ISCSI.Server
 
         public void Log(Severity severity, string message, params object[] args)
         {
+            // FlyDisk 增量：**先判级别再格式化**。上游是先 String.Format 再丢，
+            // 每条 PDU 2-3 次、每次 1-3 µs，4K 命令路径上就是几微秒的净损失。
+            if (severity > MinimumLogSeverity) return;
             Log(severity, String.Format(message, args));
         }
 

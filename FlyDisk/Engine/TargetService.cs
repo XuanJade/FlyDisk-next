@@ -1905,6 +1905,11 @@ namespace FlyDisk.Engine
                     : $"命令 {shim.CommandCount} 条：排队均 {shim.AverageQueueWaitMicroseconds:F1} µs" +
                       $"（峰值队列 {shim.PeakQueueDepth}），执行均 {shim.AverageExecMicroseconds:F1} µs";
 
+                string fastPath = disk == null
+                    ? string.Empty
+                    : $"；快路 {disk.FastPathHitsTotal} 次 / 并行读 {disk.ParallelReadsTotal} 次" +
+                      $"（{disk.ParallelReadsTotal * 100.0 / Math.Max(1, shim?.CommandCount ?? 1):F1}% 的命令走并行）";
+
                 string source = disk == null
                     ? string.Empty
                     : $"；回源 {disk.SourceReadsTotal} 次 共 {disk.SourceReadBytesTotal / 1048576.0:F1} MiB" +
@@ -1912,7 +1917,14 @@ namespace FlyDisk.Engine
                       $"；写源 {disk.SourceWritesTotal} 次 共 {disk.SourceWriteBytesTotal / 1048576.0:F1} MiB" +
                       $"，均 {disk.AverageSourceWriteMicroseconds:F1} µs";
 
-                LogService.DebugFile($"[W8.1 perf] {commands}{source}");
+                // fork 侧的两个计数器：一条命令在我们这层之外还花了多少（接收解析 / 组包+发送）
+                ISCSIServer? server = _server;
+                string transport = server == null
+                    ? string.Empty
+                    : $"；接收 {server.ReceivedPduCount} 条 均 {server.AverageReceiveMicroseconds:F1} µs" +
+                      $"；发送 {server.SentPduCount} 条 均 {server.AverageSendMicroseconds:F1} µs";
+
+                LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{transport}{source}");
             }
             catch (Exception ex)
             {
