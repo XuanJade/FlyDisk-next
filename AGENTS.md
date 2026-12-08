@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0、P1a（读路径三分相 + 读并行 + hazard 表）、P1b-1（L1 无锁快路）、P2（接收线程内联）、fork 侧日志门禁与发送攒批已落地，静态测试 **233/233**；P1b-2（源盘 OVERLAPPED）与接收线程瘦身见 §2.8。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0、P1a（读路径三分相 + 读并行 + hazard 表）、P1b-1（L1 无锁快路）、fork 侧日志门禁与发送攒批已落地，静态测试 **225/225**；P2（接收线程内联，试过但回退）、P1b-2（源盘 OVERLAPPED）与接收线程瘦身见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -127,7 +127,10 @@
   - **队列**：用自己的 `CommandQueue`，**每条命令 `Pulse` 一次**。库里的 `BlockingQueue` 只在"空→非空"Pulse 一次，一次压进 4 条只唤醒 1 个 worker（回归测试逮到过：4×120 ms 的读跑了 514 ms）；而用 `PulseAll` 又是惊群——真机实测排队 106 µs vs 执行 23 µs，改成单次 Pulse 后排队降到 13 µs、执行降到 12.9 µs（+25% 吞吐）。
 - **P1b-1 快路（已落地）**：纯 L1 命中**一次 `_ioLock` 都不取**（`TryServeFromL1`：`TryPeekL1` 内部只有 `_wheelLock`，拷贝期间槽位不会被淘汰）。前提是**写回缓冲为空**——极速模式下写回只进缓冲、不更新 L1，缓冲非空时 L1 可能是旧值，必须退回三相慢路。`WriteBackBuffer.Count` 是 `Interlocked` 维护的，无锁读安全。真机：99.95% 的读命中，这条路径是 QD 吞吐的主路。
 - **P1b-2（未做）**：源盘 `FILE_FLAG_OVERLAPPED` + N 条通道，把 `IBlockSource.MaxConcurrentIo` 提到 8。**当前它恒为 1**。真机数据说明它优先级低：整场 982 万条命令只回源 4 563 次（0.05%），源盘 QD 不是瓶颈。
-- **P2（未做）**：命中快路内联（接收线程直接回调，省两次线程跳）。
+- **P2（试过，已回退）**：把纯 L1 命中的小读直接放在接收线程上执行并回调，省掉"入队 + 唤醒 worker"两跳。
+  **实测是负优化，已 `git revert`（ebdf8ce）**：4K 随机 QD1 从 **10,046 IOPS 掉到 235 IOPS**、QD32 从 30.9k 掉到 11.4k；日志里没有任何"内联执行失败"，说明这条路确实在执行，慢在别处。
+  最可能的原因：内联回调发生在 `QueueCommand` **返回之前**，而收包侧是在 `QueueCommand` **之后**才把这条命令记成"运行中"的（`RunningSCSICommands` 等账目），两边时序对不上，响应被扣到下一个 PDU 才放行——表现就是每条命令多等一个往返。
+  **要做这条，必须先让回包侧在 `QueueCommand` 之前完成记账**（改 fork 的 `ProcessPDU` 顺序），而不是在外壳里抢跑。
 - **fork 增量（W8.1）**：实测每命令约 35 µs 里有 23 µs 落在我们代码之外（4K vs 64K 对照：固定成本 a≈35 µs、带宽 b≈2.1 ns/B）。为此在 fork 里加了两处**只加不删**的增量：
   1. `ISCSIServer.MinimumLogSeverity` / `VirtualSCSITarget.MinimumLogSeverity`：**先判级别再 `String.Format`**（上游是先格式化后丢弃，每条 PDU 2–3 次、每次 1–3 µs）；
   2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。
@@ -190,7 +193,7 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **233/233**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5、P2 内联 +8），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **225/225**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5），以最新 RESULT 为准。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
