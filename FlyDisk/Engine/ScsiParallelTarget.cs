@@ -114,12 +114,7 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>【W8.1 P2】内联执行的单条请求上限（字节）。超过就走 worker，别让接收线程等一次拷贝。</summary>
-        private const int InlineMaxBytes = 64 * 1024;
-
         private readonly VirtualSCSITarget _inner;
-        private readonly CachedPhysicalDisk? _disk;
-        private long _inlineHits;
         private readonly CommandQueue _readQueue = new CommandQueue();
         private readonly CommandQueue _serialQueue = new CommandQueue();
         private readonly List<Thread> _workers = new List<Thread>();
@@ -139,14 +134,9 @@ namespace FlyDisk.Engine
 
         /// <param name="inner">真正干活的 SCSI 目标（<see cref="VirtualSCSITarget"/> 在 FlyDisk 里就是 LUN 后端）</param>
         /// <param name="readWorkers">读 worker 数（1 = 退化成单 worker，与 P0 同构）</param>
-        /// <param name="disk">
-        /// 可选：LUN 后端。给了就启用**接收线程内联快路**（判断整段在 L1 后直接执行，
-        /// 省掉"入队 + 唤醒 worker"两跳）。为 null 时行为与之前完全一致。
-        /// </param>
-        public ScsiParallelTarget(VirtualSCSITarget inner, int readWorkers = 1, CachedPhysicalDisk? disk = null)
+        public ScsiParallelTarget(VirtualSCSITarget inner, int readWorkers = 1)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-            _disk = disk;
             _readWorkers = Math.Clamp(readWorkers, 1, 16);
 
             // INQUIRY 三个事件由内层产生，这里原样转出去（ISCSITarget 会订这层）。
@@ -208,9 +198,6 @@ namespace FlyDisk.Engine
                 Callback = OnCommandCompleted,
                 EnqueuedTicks = Stopwatch.GetTimestamp(),
             };
-
-            // 【W8.1 P2】内联快路：纯 L1 命中的小读直接在接收线程上做完（不排队、不唤醒）。
-            if (IsReadCommand(commandBytes) && TryExecuteInline(item)) return;
 
             long depth = Interlocked.Increment(ref _queueDepth);
             NotePeakDepth(depth);
@@ -309,90 +296,6 @@ namespace FlyDisk.Engine
                 Monitor.PulseAll(_writeGate);
             }
         }
-
-
-        #region 内联快路（W8.1 P2）
-
-        /// <summary>
-        /// 这条读能不能在**接收线程上**直接做完。
-        /// 三个条件都满足才做，否则原样入队：
-        /// ① 不超过 <see cref="InlineMaxBytes"/>（最坏情况下也就一次小拷贝）；
-        /// ② 它之前入队的非读命令都已完成（read-after-write 不能靠接收线程去等）；
-        /// ③ LUN 后端确认**整段在 L1 里**（写回缓冲为空 + 每块都在）。
-        /// </summary>
-        private bool TryExecuteInline(WorkItem item)
-        {
-            if (_disk == null) return false;
-            if (!TryParseRead(item.CommandBytes, out long lba, out int sectors)) return false;
-            if ((long)sectors * _disk.BytesPerSector > InlineMaxBytes) return false;
-            if (Volatile.Read(ref _writesCompleted) < Volatile.Read(ref _writesEnqueued)) return false;
-            if (!_disk.IsRangeCached(lba, sectors)) return false;
-
-            try
-            {
-                ExecuteInline(item);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                // 预判与执行之间块被淘汰、或设备报错：交回 worker 走正常路径（那里会翻成 SCSI 状态）。
-                LogService.DebugFile($"[W8.1] 内联执行失败，改走 worker（{ex.GetType().Name}）：{ex.Message}");
-                return false;
-            }
-        }
-
-        private void ExecuteInline(WorkItem item)
-        {
-            long begin = Stopwatch.GetTimestamp();
-            SCSIStatusCodeName status = _inner.ExecuteCommand(item.CommandBytes, item.Lun, item.Data, out byte[] response);
-            Interlocked.Add(ref _execTicks, Stopwatch.GetTimestamp() - begin);
-            Interlocked.Increment(ref _commands);
-            Interlocked.Increment(ref _inlineHits);
-            item.Callback?.Invoke(status, response, item.Task!);
-        }
-
-        /// <summary>从 CDB 里取出 LBA 与传输块数（READ 6/10/12/16）。</summary>
-        private static bool TryParseRead(byte[] cdb, out long lba, out int sectors)
-        {
-            lba = 0;
-            sectors = 0;
-            if (cdb == null || cdb.Length < 6) return false;
-
-            switch (cdb[0])
-            {
-                case 0x08:   // READ(6)
-                    lba = (long)(((cdb[1] & 0x1F) << 16) | (cdb[2] << 8) | cdb[3]);
-                    sectors = cdb[4] == 0 ? 256 : cdb[4];
-                    return true;
-
-                case 0x28:   // READ(10)
-                    if (cdb.Length < 10) return false;
-                    lba = ((long)cdb[2] << 24) | ((long)cdb[3] << 16) | ((long)cdb[4] << 8) | cdb[5];
-                    sectors = (cdb[7] << 8) | cdb[8];
-                    return sectors > 0;
-
-                case 0xA8:   // READ(12)
-                    if (cdb.Length < 12) return false;
-                    lba = ((long)cdb[2] << 24) | ((long)cdb[3] << 16) | ((long)cdb[4] << 8) | cdb[5];
-                    sectors = (cdb[6] << 24) | (cdb[7] << 16) | (cdb[8] << 8) | cdb[9];
-                    return sectors > 0;
-
-                case 0x88:   // READ(16)
-                    if (cdb.Length < 16) return false;
-                    lba = ((long)cdb[2] << 56) | ((long)cdb[3] << 48) | ((long)cdb[4] << 40) | ((long)cdb[5] << 32) |
-                          ((long)cdb[6] << 24) | ((long)cdb[7] << 16) | ((long)cdb[8] << 8) | cdb[9];
-                    sectors = (cdb[10] << 24) | (cdb[11] << 16) | (cdb[12] << 8) | cdb[13];
-                    return sectors > 0;
-
-                default:
-                    return false;
-            }
-        }
-
-        /// <summary>在接收线程上直接执行完的读命令数</summary>
-        public long InlineHitCount => Interlocked.Read(ref _inlineHits);
-
-        #endregion
 
         /// <summary>停掉两条队列（**测试与受控收尾用**；正常停止流程不要调，见类注释）</summary>
         public void Stop()

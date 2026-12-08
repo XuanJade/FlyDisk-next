@@ -1334,33 +1334,6 @@ namespace FlyDisk.Engine
         /// <summary>纯 L1 命中、且没取 <c>_ioLock</c> 的请求数</summary>
         public long FastPathHitsTotal => Interlocked.Read(ref _fastHits);
 
-        /// <summary>
-        /// 【W8.1 P2】这段 LBA 现在**整段在 L1 里**吗？只查不拷贝，供接收线程判断能否内联执行。
-        ///
-        /// 只是"预判"，执行时还会走一遍正常读路径：预判与执行之间块可能被淘汰，
-        /// 那种情况下读会退化成一次真实回源（在接收线程上，代价是这条连接等一次盘）。
-        /// 所以调用方要限制请求大小（见 <c>ScsiParallelTarget.InlineMaxBytes</c>）。
-        /// 写回缓冲非空时直接返回 false——极速模式下 L1 可能是旧值。
-        /// </summary>
-        public bool IsRangeCached(long lba, int sectorCount)
-        {
-            if (_sourceIo <= 0) return false;              // 没开并行目标就没有快路
-            if (_writeBack != null && _writeBack.Count > 0) return false;
-
-            int bytesPerSector = BytesPerSector;
-            long start = lba * bytesPerSector;
-            long end = start + (long)sectorCount * bytesPerSector - 1;
-            if (start < 0 || end >= Size) return false;
-
-            long firstBlock = start / BlockSize;
-            long lastBlock = end / BlockSize;
-            for (long block = firstBlock; block <= lastBlock; block++)
-            {
-                if (!_cache.Contains(block)) return false;
-            }
-            return true;
-        }
-
         /// <summary>因写代次变化而放弃回填的次数（诊断用）</summary>
         public long StaleFillSkipsTotal => Interlocked.Read(ref _staleFillSkips);
 
