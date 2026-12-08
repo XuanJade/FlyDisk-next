@@ -77,7 +77,12 @@ namespace FlyDisk.Engine
                 {
                     if (_stopped) return;
                     _queue.Enqueue(item);
-                    Monitor.PulseAll(_lock);
+                    // **只唤醒一个**：每次入队恰好一条命令，配一个 pulse。
+                    // 之前用 PulseAll 是惊群——4 个 worker 每次全被叫醒、抢同一把锁再发现有 3 个没活干，
+                    // 实测排队 106 µs vs 执行 23 µs（4.6 倍），比不加并行还慢。
+                    // 丢 pulse 也不会卡住：pulse 丢失只发生在"没有 worker 在等"的时刻，
+                    // 那种情况下队列非空，worker 干完活回来会直接拿到，不进 Wait。
+                    Monitor.Pulse(_lock);
                 }
             }
 
