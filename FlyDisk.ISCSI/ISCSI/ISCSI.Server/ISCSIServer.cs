@@ -422,7 +422,15 @@ namespace ISCSI.Server
         /// **1 = 关闭攒批**（每条响应一次 Send），用来对照"攒批是否拖慢大块传输"。
         /// 可用环境变量 FLYDISK_SEND_BATCH 覆盖（不用重新编译就能做 A/B）。
         /// </summary>
-        private static readonly int SendBatchSize = ReadEnvInt("FLYDISK_SEND_BATCH", 1);
+        private static readonly int SendBatchSize = ReadEnvInt("FLYDISK_SEND_BATCH", 16);
+
+        /// <summary>
+        /// FlyDisk 增量：**一批的总字节上限**。真机 A/B 结论：
+        /// 攒批对 4K 响应（一条 4 KiB）是净赚（QD32 98 → 158 MB/s），
+        /// 但对 1 MiB 响应是净亏（一次 1 MiB 的 WSASend 让接收端无法流水，131 → 331 MB/s 差 2.8 倍）。
+        /// 所以按字节封顶：小响应攒批，大响应切成 256 KiB 一批。
+        /// </summary>
+        private static readonly int SendBatchBytes = ReadEnvInt("FLYDISK_SEND_BATCH_BYTES", 256 * 1024);
 
         /// <summary>FlyDisk 增量：收发缓冲大小，环境变量 FLYDISK_SOCKBUF 可覆盖（0 = 用系统默认）。</summary>
         private static readonly int SocketBufferBytes = ReadEnvInt("FLYDISK_SOCKBUF", 0);
@@ -449,6 +457,7 @@ namespace ISCSI.Server
 
                 buffers.Clear();
                 bool closeConnection = false;
+                int batchBytes = 0;
 
                 while (true)
                 {
@@ -467,7 +476,9 @@ namespace ISCSI.Server
                         state.ConnectionParameters.StatSN++;
                     }
 
-                    buffers.Add(new ArraySegment<byte>(response.GetBytes()));
+                    byte[] pduBytes = response.GetBytes();
+                    buffers.Add(new ArraySegment<byte>(pduBytes));
+                    batchBytes += pduBytes.Length;
 
                     if (response is LogoutResponsePDU)
                     {
@@ -481,7 +492,8 @@ namespace ISCSI.Server
                         break;
                     }
 
-                    if (buffers.Count >= SendBatchSize || state.SendQueue.Count == 0)
+                    if (buffers.Count >= SendBatchSize || batchBytes >= SendBatchBytes ||
+                        state.SendQueue.Count == 0)
                     {
                         break;
                     }
