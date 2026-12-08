@@ -130,7 +130,9 @@
 - **fork 增量（W8.1）**：实测每命令约 35 µs 里有 23 µs 落在我们代码之外（4K vs 64K 对照：固定成本 a≈35 µs、带宽 b≈2.1 ns/B）。为此在 fork 里加了两处**只加不删**的增量：
   1. `ISCSIServer.MinimumLogSeverity` / `VirtualSCSITarget.MinimumLogSeverity`：**先判级别再 `String.Format`**（上游是先格式化后丢弃，每条 PDU 2–3 次、每次 1–3 µs）；
   2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。
+  3. **发送攒批**：`ProcessSendQueue` 从队列里最多攒 16 条响应、用 `Socket.Send(IList<ArraySegment<byte>>)` 一次发出；队列空就立即发（QD1 延迟不受影响）。配合收发缓冲各 1 MiB，**发送均 37.6 → 19.5 µs，QD32 101 → 158 MB/s（+53%）、QD64 118 → 188 MB/s（+59%）**。
   上游版权头未改；改动处统一带 `// FlyDisk 增量` 注释。
+- **当前天花板**：QD64 约 45–52k IOPS 时，接收线程 16.8 µs/PDU、执行 8.8 µs、发送 19.5 µs（含批内摊薄）。**下一个瓶颈是接收线程**（每 PDU 的解析与分配）；QD1 则是纯延迟问题（端到端 ~95–100 µs，我们进程内只占 ~26 µs）。
 - 计划与决策见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**。
 
 ---
