@@ -185,6 +185,17 @@ namespace ISCSI.Server
             state.ConnectionParameters.InitiatorEndPoint = clientSocket.RemoteEndPoint as IPEndPoint;
             // Disable the Nagle Algorithm for this tcp socket:
             clientSocket.NoDelay = true;
+            // FlyDisk 增量：加大收发缓冲。发送线程是单线程，缓冲太小会让它每条响应都在流控上等，
+            // 真机实测每条 4K 响应 37.6 us，其中大头就是这次等待。
+            try
+            {
+                clientSocket.SendBufferSize = 1 << 20;
+                clientSocket.ReceiveBufferSize = 1 << 20;
+            }
+            catch (SocketException)
+            {
+                // 设不上就用系统默认，不影响功能
+            }
             state.ClientSocket = clientSocket;
             Thread senderThread = new Thread(delegate()
             {
@@ -403,73 +414,105 @@ namespace ISCSI.Server
             }
         }
 
+        /// <summary>FlyDisk 增量：一次 Send 最多捎带多少条响应（scatter-gather，省系统调用与流控往返）。</summary>
+        private const int SendBatchSize = 16;
+
         private void ProcessSendQueue(ConnectionState state)
         {
             LogTrace("Entering ProcessSendQueue");
+            Socket clientSocket = state.ClientSocket;
+            var buffers = new List<ArraySegment<byte>>(SendBatchSize);
+
             while (true)
             {
                 ISCSIPDU response;
-                bool stopped = !state.SendQueue.TryDequeue(out response);
-                if (stopped)
+                if (!state.SendQueue.TryDequeue(out response))
                 {
                     return;
                 }
-                Socket clientSocket = state.ClientSocket;
-                PDUHelper.SetStatSN(response, state.ConnectionParameters.StatSN);
-                if (state.Session != null)
+
+                buffers.Clear();
+                bool closeConnection = false;
+
+                while (true)
                 {
-                    PDUHelper.SetExpCmdSN(response, state.Session.ExpCmdSN, state.Session.ExpCmdSN + state.Session.CommandQueueSize);
-                }
-                if ((response is NOPInPDU && ((NOPInPDU)response).InitiatorTaskTag != 0xffffffff) ||
-                    response is SCSIResponsePDU ||
-                    response is LoginResponsePDU ||
-                    response is TextResponsePDU ||
-                    (response is SCSIDataInPDU && ((SCSIDataInPDU)response).StatusPresent) ||
-                    response is RejectPDU)
-                {
-                    state.ConnectionParameters.StatSN++;
-                }
-                try
-                {
-                    // FlyDisk 增量：组包（GetBytes 的分配 + 拷贝）与 Send 一起计时——
-                    // 发送线程是单线程，这一段就是吞吐上限的直接候选。
-                    long sendBegin = Stopwatch.GetTimestamp();
-                    clientSocket.Send(response.GetBytes());
-                    Interlocked.Add(ref _sendTicks, Stopwatch.GetTimestamp() - sendBegin);
-                    Interlocked.Increment(ref _sendCount);
-                    Log(Severity.Verbose, "[{0}] Sent response to initator, Operation: {1}, Size: {2}", state.ConnectionIdentifier, response.OpCode, response.Length);
+                    PDUHelper.SetStatSN(response, state.ConnectionParameters.StatSN);
+                    if (state.Session != null)
+                    {
+                        PDUHelper.SetExpCmdSN(response, state.Session.ExpCmdSN, state.Session.ExpCmdSN + state.Session.CommandQueueSize);
+                    }
+                    if ((response is NOPInPDU && ((NOPInPDU)response).InitiatorTaskTag != 0xffffffff) ||
+                        response is SCSIResponsePDU ||
+                        response is LoginResponsePDU ||
+                        response is TextResponsePDU ||
+                        (response is SCSIDataInPDU && ((SCSIDataInPDU)response).StatusPresent) ||
+                        response is RejectPDU)
+                    {
+                        state.ConnectionParameters.StatSN++;
+                    }
+
+                    buffers.Add(new ArraySegment<byte>(response.GetBytes()));
+
                     if (response is LogoutResponsePDU)
                     {
-                        clientSocket.Close(); // We can close the connection now
-                        LogTrace("Leaving ProcessSendQueue");
-                        return;
+                        closeConnection = true;
+                        break;
                     }
-                    else if (response is LoginResponsePDU)
+                    if (response is LoginResponsePDU && ((LoginResponsePDU)response).Status != LoginResponseStatusName.Success)
                     {
-                        if (((LoginResponsePDU)response).Status != LoginResponseStatusName.Success)
-                        {
-                            // Login Response: If the Status Class is not 0, the initiator and target MUST close the TCP connection.
-                            clientSocket.Close(); // We can close the connection now
-                            LogTrace("Leaving ProcessSendQueue");
-                            return;                            
-                        }
+                        // Login Response: If the Status Class is not 0, the initiator and target MUST close the TCP connection.
+                        closeConnection = true;
+                        break;
                     }
+
+                    if (buffers.Count >= SendBatchSize || state.SendQueue.Count == 0)
+                    {
+                        break;
+                    }
+                    if (!state.SendQueue.TryDequeue(out response))
+                    {
+                        break;
+                    }
+                }
+
+                try
+                {
+                    // FlyDisk 增量：把攒下来的多条响应**一次** Send 出去（scatter-gather）。
+                    // 单线程发送时，每条一次的 socket.Send（含流控等待）就是吞吐上限：
+                    // 真机实测每条 4K 响应 37.6 us，正好等于 QD32/QD64 的天花板（约 26.6k IOPS）。
+                    long sendBegin = Stopwatch.GetTimestamp();
+                    if (buffers.Count == 1)
+                    {
+                        clientSocket.Send(buffers[0].Array!, buffers[0].Offset, buffers[0].Count, SocketFlags.None);
+                    }
+                    else
+                    {
+                        clientSocket.Send(buffers);
+                    }
+                    Interlocked.Add(ref _sendTicks, Stopwatch.GetTimestamp() - sendBegin);
+                    Interlocked.Add(ref _sendCount, buffers.Count);
                 }
                 catch (SocketException ex)
                 {
-                    Log(Severity.Verbose, "[{0}] Failed to send response to initator. Operation: {1}, Size: {2}, SocketException: {3}", state.ConnectionIdentifier, response.OpCode, response.Length, ex.Message);
+                    Log(Severity.Verbose, "[{0}] Failed to send response to initator. SocketException: {1}", state.ConnectionIdentifier, ex.Message);
                     LogTrace("Leaving ProcessSendQueue");
                     return;
                 }
                 catch (ObjectDisposedException)
                 {
-                    Log(Severity.Verbose, "[{0}] Failed to send response to initator. Operation: {1}, Size: {2}. ObjectDisposedException", state.ConnectionIdentifier, response.OpCode, response.Length);
+                    Log(Severity.Verbose, "[{0}] Failed to send response to initator. ObjectDisposedException", state.ConnectionIdentifier);
+                    LogTrace("Leaving ProcessSendQueue");
+                    return;
+                }
+
+                if (closeConnection)
+                {
+                    clientSocket.Close();
                     LogTrace("Leaving ProcessSendQueue");
                     return;
                 }
             }
         }
-
         public void Log(Severity severity, string message)
         {
             // FlyDisk 增量：低于阈值的连事件都不发（订阅方本来也会丢弃）
