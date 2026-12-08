@@ -123,6 +123,9 @@ namespace FlyDisk.Engine
         private long _staleFillSkips;
         private long _fastHits;
 
+        // W8.1 诊断：并行读三相的耗时与回填块数（回答"1 MiB 读的 8 ms 花在哪"）
+        private long _phase1Ticks, _phase2Ticks, _phase3Ticks, _fillBlocks;
+
         /// <summary>快路用的块缓冲：每个 worker 线程一份（SCSI 命令不会在一条线程上嵌套执行）</summary>
         [ThreadStatic] private static byte[]? _threadScratch;
 
@@ -1135,6 +1138,7 @@ namespace FlyDisk.Engine
                 bool canCache;
 
                 // ── 相 1（持锁）：查写回缓冲 → L1 → L2；命中就地拷；未命中攒成段
+                long phaseBegin = Stopwatch.GetTimestamp();
                 lock (_ioLock)
                 {
                     if (_closed) throw new IOException(Locale.T("engine.disk.stopped"));
@@ -1199,6 +1203,9 @@ namespace FlyDisk.Engine
                     readToken = _hazards.BeginRead(firstMiss.Start, lastMiss.Start + lastMiss.Blocks - 1);
                 }
 
+                Interlocked.Add(ref _phase1Ticks, Stopwatch.GetTimestamp() - phaseBegin);
+                phaseBegin = Stopwatch.GetTimestamp();
+
                 var filled = new List<FilledRun>(misses.Count + 1);
 
                 // ── 相 2（不持锁）：源盘读。登记必须在拿锁之前注销，见 InFlightIoTable 的说明。
@@ -1221,6 +1228,9 @@ namespace FlyDisk.Engine
                     _hazards.EndRead(readToken!);
                 }
 
+                Interlocked.Add(ref _phase2Ticks, Stopwatch.GetTimestamp() - phaseBegin);
+                phaseBegin = Stopwatch.GetTimestamp();
+
                 // ── 相 3（持锁）：代次没变才回填（变了 = 期间有源盘写，数据可能已过期）
                 lock (_ioLock)
                 {
@@ -1236,6 +1246,7 @@ namespace FlyDisk.Engine
                                 if (run.L1Only) _cache.SetBlockL1Only(run.Start + i, run.Data, i * BlockSize);
                                 else _cache.SetBlock(run.Start + i, run.Data, i * BlockSize);
                             }
+                            Interlocked.Add(ref _fillBlocks, run.Blocks);
                         }
                     }
                     else
@@ -1243,6 +1254,8 @@ namespace FlyDisk.Engine
                         Interlocked.Increment(ref _staleFillSkips);
                     }
                 }
+
+                Interlocked.Add(ref _phase3Ticks, Stopwatch.GetTimestamp() - phaseBegin);
 
                 Interlocked.Increment(ref _readCommands);
                 Interlocked.Add(ref _readSectors, sectorCount);
@@ -1318,6 +1331,14 @@ namespace FlyDisk.Engine
 
         /// <summary>因写代次变化而放弃回填的次数（诊断用）</summary>
         public long StaleFillSkipsTotal => Interlocked.Read(ref _staleFillSkips);
+
+        /// <summary>并行读三相的平均耗时（微秒）</summary>
+        public double AveragePhase1Microseconds => AverageMicroseconds(ref _phase1Ticks, ParallelReadsTotal);
+        public double AveragePhase2Microseconds => AverageMicroseconds(ref _phase2Ticks, ParallelReadsTotal);
+        public double AveragePhase3Microseconds => AverageMicroseconds(ref _phase3Ticks, ParallelReadsTotal);
+
+        /// <summary>相 3 实际回填进缓存的块数</summary>
+        public long FilledBlocksTotal => Interlocked.Read(ref _fillBlocks);
 
         #endregion
 

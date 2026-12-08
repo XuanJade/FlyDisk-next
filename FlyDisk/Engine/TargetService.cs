@@ -1905,6 +1905,12 @@ namespace FlyDisk.Engine
                     : $"命令 {shim.CommandCount} 条：排队均 {shim.AverageQueueWaitMicroseconds:F1} µs" +
                       $"（峰值队列 {shim.PeakQueueDepth}），执行均 {shim.AverageExecMicroseconds:F1} µs";
 
+                string phases = disk == null
+                    ? string.Empty
+                    : $"；三相 1/2/3 = {disk.AveragePhase1Microseconds:F1} / {disk.AveragePhase2Microseconds:F1}" +
+                      $" / {disk.AveragePhase3Microseconds:F1} µs；回填 {disk.FilledBlocksTotal} 块" +
+                      $"（放弃 {disk.StaleFillSkipsTotal}）；写回残留 {disk.PendingWriteBlocks} 块";
+
                 string fastPath = disk == null
                     ? string.Empty
                     : $"；快路 {disk.FastPathHitsTotal} 次 / 并行读 {disk.ParallelReadsTotal} 次" +
@@ -1924,7 +1930,7 @@ namespace FlyDisk.Engine
                     : $"；接收 {server.ReceivedPduCount} 条 均 {server.AverageReceiveMicroseconds:F1} µs" +
                       $"；发送 {server.SentPduCount} 条 均 {server.AverageSendMicroseconds:F1} µs";
 
-                LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{transport}{source}");
+                LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{phases}{transport}{source}");
             }
             catch (Exception ex)
             {
