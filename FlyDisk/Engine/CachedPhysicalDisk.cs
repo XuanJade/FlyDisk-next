@@ -121,6 +121,10 @@ namespace FlyDisk.Engine
         private readonly InFlightIoTable _hazards = new();
         private long _parallelReads;
         private long _staleFillSkips;
+        private long _fastHits;
+
+        /// <summary>快路用的块缓冲：每个 worker 线程一份（SCSI 命令不会在一条线程上嵌套执行）</summary>
+        [ThreadStatic] private static byte[]? _threadScratch;
 
         /// <summary>写源盘前等在途读的上限：超时说明有读卡死在设备里，不能再保证顺序</summary>
         private const int SourceIoWaitMs = 30000;
@@ -922,6 +926,47 @@ namespace FlyDisk.Engine
             public bool L1Only;
         }
 
+
+        /// <summary>
+        /// 【W8.1 P1b-1】纯 L1 命中的**无 <c>_ioLock</c> 快路**。
+        ///
+        /// 真机数据：99.95% 的读是 L1 命中，但每条都要先拿 <c>_ioLock</c>（保护写回缓冲 + L2），
+        /// 再拿块级 <c>_wheelLock</c>。一次 QD64 扫描里执行均 12.9 µs、排队均 13.4 µs，
+        /// 而 G2（QD32 150 MB/s）要求 26.7 µs/命令——两把锁就是最显眼的那部分。
+        ///
+        /// 安全性靠三条：
+        /// ① <c>TryPeekL1</c> 只查 L1，槽位在**拷贝期间**由 <c>_wheelLock</c> 保护，不会被淘汰/复用；
+        /// ② 极速模式的写回缓冲里可能压着**比 L1 更新**的数据（写回不更新 L1），所以**缓冲非空就放弃快路**；
+        ///    缓冲为空 ⇒ L1 就是权威值（写穿时源盘刚写完会 UpdateBlock；写回落盘后也会 UpdateBlock）；
+        /// ③ 读-写顺序由 SCSI 层保证：读执行前，它之前入队的非读命令已经全部完成。
+        /// </summary>
+        private bool TryServeFromL1(byte[] result, long firstBlock, long lastBlock,
+                                    long requestStart, long requestEnd)
+        {
+            // Count 是 Interlocked 维护的（见 WriteBackBuffer 注释），无锁读安全。
+            if (_writeBack != null && _writeBack.Count > 0) return false;
+
+            byte[] scratch = ThreadScratch();
+            for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+            {
+                if (!_cache.TryPeekL1(blockIndex, scratch, 0)) return false;
+                CopyBlockToResult(scratch, 0, blockIndex, result, requestStart, requestEnd);
+            }
+            return true;
+        }
+
+        /// <summary>取本线程的块缓冲（快路用）；块大小最大 1 MiB，worker 数 ≤ 16</summary>
+        private byte[] ThreadScratch()
+        {
+            byte[]? buffer = _threadScratch;
+            if (buffer == null || buffer.Length < BlockSize)
+            {
+                buffer = new byte[BlockSize];
+                _threadScratch = buffer;
+            }
+            return buffer;
+        }
+
         /// <summary>
         /// 并行读：**锁内只做缓存查找与拷贝，源盘 I/O 在锁外**。
         ///
@@ -959,6 +1004,16 @@ namespace FlyDisk.Engine
                 var result = new byte[totalBytes];
                 long firstBlock = requestStart / BlockSize;
                 long lastBlock = (requestEnd - 1) / BlockSize;
+
+                // ── 快路：纯 L1 命中**一次 _ioLock 都不取**（真机上 99.9% 的读走这里）
+                if (TryServeFromL1(result, firstBlock, lastBlock, requestStart, requestEnd))
+                {
+                    Interlocked.Increment(ref _readCommands);
+                    Interlocked.Add(ref _readSectors, sectorCount);
+                    Interlocked.Increment(ref _readFullHitCommands);
+                    Interlocked.Increment(ref _fastHits);
+                    return result;
+                }
 
                 var misses = new List<MissRun>();
                 object? readToken = null;
@@ -1142,6 +1197,9 @@ namespace FlyDisk.Engine
 
         /// <summary>走并行读路径的请求数（0 = 全走串行老路）</summary>
         public long ParallelReadsTotal => Interlocked.Read(ref _parallelReads);
+
+        /// <summary>纯 L1 命中、且没取 <c>_ioLock</c> 的请求数</summary>
+        public long FastPathHitsTotal => Interlocked.Read(ref _fastHits);
 
         /// <summary>因写代次变化而放弃回填的次数（诊断用）</summary>
         public long StaleFillSkipsTotal => Interlocked.Read(ref _staleFillSkips);
