@@ -16,31 +16,31 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using SCSI;
-using Utilities;
 
 namespace FlyDisk.Engine
 {
     /// <summary>
-    /// 【W8.1 P0】SCSI 命令队列的**可观测外壳**：单 worker、严格 FIFO，行为与库里的
-    /// <c>SCSITarget</c> 一致，只是多记两段时间。
+    /// 【W8.1】SCSI 命令队列：**读并行 + 其余串行**，同时是可观测外壳。
     ///
-    /// **为什么需要这一层**：库的 <c>ProcessCommandQueue</c> 是私有方法，命令从"入队"到
-    /// "开始执行"等了多久、执行本身花了多久，外面一概看不见。而 W8.1 要回答的第一个问题是
-    /// "4K 命中 154 µs 里，有多少是我们的层（缓存查找 + 拷贝），多少是排队与线程跳"——
-    /// 没有这两个数，后面的拆锁与并行只能靠猜。
+    /// **P0 阶段**只做同构外壳（单 worker、严格 FIFO）与计时；**P1 起**按命令类型分流：
     ///
-    /// **P0 刻意不改变任何行为**：
-    /// * 单线程、FIFO —— 与库里一模一样（同 LBA 写序、read-after-write 的既有语义原样保留）；
-    /// * 队列**不排空** —— 停止时仍靠 <see cref="CachedPhysicalDisk.Close"/> 让残余命令快速失败并
-    ///   正常递减 <c>RunningSCSICommands</c>；若在这里 Stop 队列，未执行的命令永远不会回调，
-    ///   登出时的 <c>WaitUntilZero</c> 会白等 10 秒（见 <c>TargetService.StopCore</c> 的注释）。
+    /// * **READ（0x08/0x28/0xA8/0x88）** → K 个读 worker（K = <c>ParallelWorkers</c>，默认 4）。
+    ///   读-读之间没有共享状态，可以真并行。
+    /// * **其余一切（写、SYNCHRONIZE CACHE、INQUIRY…）** → **同一个串行 worker**（严格 FIFO）。
+    ///   写序、FLUSH 屏障、登录期的杂项命令全部保持今天的语义，一条都不改。
     ///
-    /// 后续阶段会在这层上加东西（P1：读路径出锁 + 源盘 OVERLAPPED 通道；P2：命中快路内联），
-    /// 所以从 P0 起就把它做成独立类型，**不去改 fork**（<see cref="SCSITargetInterface"/> 是公开的，
-    /// <see cref="ISCSITarget"/> 接受任意实现）。
+    /// **read-after-write 保护**：读在入队时记下"此刻已经入队了几条非读命令"，执行前等到这些命令
+    /// **全部完成**才动手（<see cref="WaitForWritesBefore"/>）。否则一条读可能越过它前面那条写，
+    /// 从缓存里拿到写之前的旧值——那是数据正确性问题，不是性能问题。
+    ///
+    /// **队列不排空**：停止时仍靠 <see cref="CachedPhysicalDisk.Close"/> 让残余命令快速失败并正常递减
+    /// <c>RunningSCSICommands</c>；若在这里 Stop 队列，未执行的命令永远不会回调，
+    /// 登出时的 <c>WaitUntilZero</c> 会白等 10 秒（见 <c>TargetService.StopCore</c> 的注释）。
+    /// <see cref="Stop"/> 只给测试与将来的受控收尾用。
     /// </summary>
     public sealed class ScsiParallelTarget : SCSITargetInterface
     {
@@ -53,43 +53,133 @@ namespace FlyDisk.Engine
             public object? Task;
             public OnCommandCompleted? Callback;
             public long EnqueuedTicks;
+            /// <summary>入队那一刻已经入队了几条非读命令（读要等它们全部完成）</summary>
+            public long WritesEnqueuedBefore;
+        }
+
+        /// <summary>
+        /// 多消费者安全的小队列。
+        ///
+        /// **不能用库里的 <c>BlockingQueue</c>**：它只在"空 → 非空"那一下 Pulse 一次，
+        /// 一次压进 4 条命令只会唤醒 1 个 worker，其余 3 条躺在队列里等下一次入队——
+        /// 读并行会被悄悄吃掉（W8.1 的回归测试逮到过：4 条 120 ms 的读花了 514 ms）。
+        /// 这里用 PulseAll，空转醒来的 worker 发现队列空就继续睡，代价只是几次无谓唤醒。
+        /// </summary>
+        private sealed class CommandQueue
+        {
+            private readonly Queue<WorkItem> _queue = new Queue<WorkItem>();
+            private readonly object _lock = new object();
+            private bool _stopped;
+
+            public void Enqueue(WorkItem item)
+            {
+                lock (_lock)
+                {
+                    if (_stopped) return;
+                    _queue.Enqueue(item);
+                    Monitor.PulseAll(_lock);
+                }
+            }
+
+            public bool TryDequeue(out WorkItem? item)
+            {
+                lock (_lock)
+                {
+                    while (_queue.Count == 0)
+                    {
+                        if (_stopped)
+                        {
+                            item = null;
+                            return false;
+                        }
+                        Monitor.Wait(_lock);
+                    }
+                    item = _queue.Dequeue();
+                    return true;
+                }
+            }
+
+            public void Stop()
+            {
+                lock (_lock)
+                {
+                    _stopped = true;
+                    Monitor.PulseAll(_lock);
+                }
+            }
         }
 
         private readonly VirtualSCSITarget _inner;
-        private readonly BlockingQueue<WorkItem> _queue = new BlockingQueue<WorkItem>();
-        private readonly Thread _worker;
+        private readonly CommandQueue _readQueue = new CommandQueue();
+        private readonly CommandQueue _serialQueue = new CommandQueue();
+        private readonly List<Thread> _workers = new List<Thread>();
+        private readonly int _readWorkers;
 
-        // 计时（Stopwatch 时间戳，报告时再换算成微秒）
+        // 计时
         private long _commands;
         private long _queueWaitTicks;
         private long _execTicks;
         private long _queueDepth;
         private long _peakQueueDepth;
 
+        // read-after-write 栅栏
+        private readonly object _writeGate = new object();
+        private long _writesEnqueued;
+        private long _writesCompleted;
+
         /// <param name="inner">真正干活的 SCSI 目标（<see cref="VirtualSCSITarget"/> 在 FlyDisk 里就是 LUN 后端）</param>
-        public ScsiParallelTarget(VirtualSCSITarget inner)
+        /// <param name="readWorkers">读 worker 数（1 = 退化成单 worker，与 P0 同构）</param>
+        public ScsiParallelTarget(VirtualSCSITarget inner, int readWorkers = 1)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+            _readWorkers = Math.Clamp(readWorkers, 1, 16);
 
             // INQUIRY 三个事件由内层产生，这里原样转出去（ISCSITarget 会订这层）。
-            // 事件声明里已经给了空委托，所以不需要判空。
             _inner.OnStandardInquiry += (_, args) => OnStandardInquiry(this, args);
             _inner.OnUnitSerialNumberInquiry += (_, args) => OnUnitSerialNumberInquiry(this, args);
             _inner.OnDeviceIdentificationInquiry += (_, args) => OnDeviceIdentificationInquiry(this, args);
 
-            _worker = new Thread(ProcessQueue)
+            for (int i = 0; i < _readWorkers; i++)
+            {
+                Thread worker = new Thread(() => ProcessReadQueue(i))
+                {
+                    IsBackground = true,
+                    Name = _readWorkers == 1 ? "FlyDisk.ScsiTarget" : $"FlyDisk.ScsiRead{i}",
+                };
+                _workers.Add(worker);
+                worker.Start();
+            }
+
+            Thread serial = new Thread(ProcessSerialQueue)
             {
                 IsBackground = true,
-                Name = "FlyDisk.ScsiTarget",
+                Name = "FlyDisk.ScsiSerial",
             };
-            _worker.Start();
+            _workers.Add(serial);
+            serial.Start();
         }
 
         #region 队列与执行
 
+        /// <summary>READ(6/10/12/16) 的 CDB 首字节</summary>
+        private static bool IsReadCommand(byte[] commandBytes)
+        {
+            if (commandBytes == null || commandBytes.Length == 0) return false;
+            switch (commandBytes[0])
+            {
+                case 0x08: // READ(6)
+                case 0x28: // READ(10)
+                case 0xA8: // READ(12)
+                case 0x88: // READ(16)
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         /// <summary>
-        /// 入队（由接收线程调用）。**不在接收线程上执行**：读未命中会阻塞几十毫秒，
-        /// 那样会把整条连接后面的命令一起堵住（正是 issue #18 的形态）。
+        /// 入队（由接收线程调用——**单线程**，所以这里的顺序就是 CmdSN 顺序）。
+        /// 读与"其余"分流；读要记住自己前面排了几条非读命令，执行前等它们完成。
         /// </summary>
         public void QueueCommand(byte[] commandBytes, LUNStructure lun, byte[] data, object task,
             OnCommandCompleted OnCommandCompleted)
@@ -106,43 +196,109 @@ namespace FlyDisk.Engine
 
             long depth = Interlocked.Increment(ref _queueDepth);
             NotePeakDepth(depth);
-            _queue.Enqueue(item);
+
+            if (IsReadCommand(commandBytes))
+            {
+                item.WritesEnqueuedBefore = Volatile.Read(ref _writesEnqueued);
+                _readQueue.Enqueue(item);
+            }
+            else
+            {
+                Interlocked.Increment(ref _writesEnqueued);
+                _serialQueue.Enqueue(item);
+            }
         }
 
-        /// <summary>worker：取一条、执行一条、回调一条。与库的 <c>ProcessCommandQueue</c> 同构</summary>
-        private void ProcessQueue()
+        /// <summary>读 worker：等它前面的非读命令全部完成，再执行</summary>
+        private void ProcessReadQueue(int index)
         {
             while (true)
             {
                 WorkItem? item;
-                if (!_queue.TryDequeue(out item) || item == null) return;   // 队列被 Stop
+                if (!_readQueue.TryDequeue(out item) || item == null) return;
 
-                Interlocked.Decrement(ref _queueDepth);
-                long begin = Stopwatch.GetTimestamp();
-                Interlocked.Add(ref _queueWaitTicks, begin - item.EnqueuedTicks);
-
-                byte[] response;
-                SCSIStatusCodeName status;
-                try
-                {
-                    status = _inner.ExecuteCommand(item.CommandBytes, item.Lun, item.Data, out response);
-                }
-                catch (Exception ex)
-                {
-                    // 与库的行为一致：这条线程上的异常会带走进程（上层只兜底 IOException /
-                    // ArgumentOutOfRangeException）。这里只补一条现场，然后原样抛出。
-                    LogService.DebugFile($"[W8.1] SCSI 命令执行异常（{ex.GetType().Name}）：{ex.Message}");
-                    throw;
-                }
-
-                Interlocked.Add(ref _execTicks, Stopwatch.GetTimestamp() - begin);
-                Interlocked.Increment(ref _commands);
-                item.Callback?.Invoke(status, response, item.Task!);
+                WaitForWritesBefore(item.WritesEnqueuedBefore);
+                ExecuteOne(item);
             }
         }
 
-        /// <summary>停掉队列（**测试与将来的受控收尾用**；正常停止流程不要调，见类注释）</summary>
-        public void Stop() => _queue.Stop();
+        /// <summary>串行 worker：写、FLUSH、以及其它一切非读命令，严格 FIFO</summary>
+        private void ProcessSerialQueue()
+        {
+            while (true)
+            {
+                WorkItem? item;
+                if (!_serialQueue.TryDequeue(out item) || item == null) return;
+
+                ExecuteOne(item);
+
+                lock (_writeGate)
+                {
+                    _writesCompleted++;
+                    Monitor.PulseAll(_writeGate);
+                }
+            }
+        }
+
+        /// <summary>取一条、执行一条、回调一条（与库的 <c>ProcessCommandQueue</c> 同构）</summary>
+        private void ExecuteOne(WorkItem item)
+        {
+            Interlocked.Decrement(ref _queueDepth);
+            long begin = Stopwatch.GetTimestamp();
+            Interlocked.Add(ref _queueWaitTicks, begin - item.EnqueuedTicks);
+
+            byte[] response;
+            SCSIStatusCodeName status;
+            try
+            {
+                status = _inner.ExecuteCommand(item.CommandBytes, item.Lun, item.Data, out response);
+            }
+            catch (Exception ex)
+            {
+                // 与库的行为一致：这条线程上的异常会带走进程（上层只兜底 IOException /
+                // ArgumentOutOfRangeException）。这里只补一条现场，然后原样抛出。
+                LogService.DebugFile($"[W8.1] SCSI 命令执行异常（{ex.GetType().Name}）：{ex.Message}");
+                throw;
+            }
+
+            Interlocked.Add(ref _execTicks, Stopwatch.GetTimestamp() - begin);
+            Interlocked.Increment(ref _commands);
+            item.Callback?.Invoke(status, response, item.Task!);
+        }
+
+        /// <summary>
+        /// 等到"本读入队之前排进去的非读命令"全部执行完。
+        /// 没有这条，读就可能越过它前面那条写，从缓存里拿到写之前的旧值（read-after-write 冒险）。
+        /// </summary>
+        private void WaitForWritesBefore(long writesEnqueuedBefore)
+        {
+            if (writesEnqueuedBefore <= 0) return;
+            lock (_writeGate)
+            {
+                while (Volatile.Read(ref _writesCompleted) < writesEnqueuedBefore)
+                {
+                    Monitor.Wait(_writeGate, 1000);
+                }
+            }
+        }
+
+        /// <summary>放行所有在等写的读（只给停止/测试用，免得收尾时挂住）</summary>
+        private void ReleaseWaitingReads()
+        {
+            lock (_writeGate)
+            {
+                _writesCompleted = Volatile.Read(ref _writesEnqueued);
+                Monitor.PulseAll(_writeGate);
+            }
+        }
+
+        /// <summary>停掉两条队列（**测试与受控收尾用**；正常停止流程不要调，见类注释）</summary>
+        public void Stop()
+        {
+            ReleaseWaitingReads();
+            _readQueue.Stop();
+            _serialQueue.Stop();
+        }
 
         /// <summary>同步执行一条命令（接口要求；服务器自己不调这条，测试用）</summary>
         public SCSIStatusCodeName ExecuteCommand(byte[] commandBytes, LUNStructure lun, byte[] data,
@@ -178,6 +334,9 @@ namespace FlyDisk.Engine
 
         /// <summary>已执行完的命令数（回调之前计一次）</summary>
         public long CommandCount => Interlocked.Read(ref _commands);
+
+        /// <summary>读 worker 数（1 = 单 worker，与 P0 同构）</summary>
+        public int ReadWorkerCount => _readWorkers;
 
         /// <summary>排队等待的平均微秒数（入队 → 开始执行）</summary>
         public double AverageQueueWaitMicroseconds => AverageMicroseconds(ref _queueWaitTicks);

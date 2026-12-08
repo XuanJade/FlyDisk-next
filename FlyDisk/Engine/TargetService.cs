@@ -440,9 +440,21 @@ namespace FlyDisk.Engine
             CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
             _cache = new CacheService(_config, info, geometry, policy);
             string? journalPath = ResolveJournalPath(info, policy);
+
+            // W8.1：读路径拆不拆、源盘能并发几个，一次算清交给 LUN 后端。
+            // 0 = 不拆（走 W7 的整条持锁串行读）；块源自己声明能并发几个是硬上限（远程 / 同步句柄都是 1）。
+            int parallelSourceIo = 0;
+            if (_config.ParallelTarget)
+            {
+                parallelSourceIo = Math.Max(1, Math.Min(_config.ParallelIo, source.MaxConcurrentIo));
+                LogService.DebugFile($"[W8.1] 读路径三分相已启用：源盘并发 {parallelSourceIo}" +
+                                     $"（配置 {_config.ParallelIo}，块源上限 {source.MaxConcurrentIo}）");
+            }
+
             try
             {
-                _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy, journalPath);
+                _disk = new CachedPhysicalDisk(source, _cache, geometry.BlockSize, policy, journalPath,
+                    parallelSourceIo);
             }
             catch
             {
@@ -484,9 +496,10 @@ namespace FlyDisk.Engine
             SCSITargetInterface scsiTarget = virtualTarget;
             if (_config.ParallelTarget)
             {
-                parallelShim = new ScsiParallelTarget(virtualTarget);
+                int readWorkers = Math.Clamp(_config.ParallelWorkers, 1, 16);
+                parallelShim = new ScsiParallelTarget(virtualTarget, readWorkers);
                 scsiTarget = parallelShim;
-                LogService.DebugFile("[W8.1] 并行目标外壳已启用（P0：单 worker + 计时，读写行为不变）");
+                LogService.DebugFile($"[W8.1] 并行目标已启用：读 worker {readWorkers}（其余命令仍单线程 FIFO）");
             }
 
             var target = new ISCSITarget(_config.TargetIqn, scsiTarget);

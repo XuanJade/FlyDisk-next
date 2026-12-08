@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交（P0 之前的静态测试 168/168）；W8.1 并行 target 的 P0（可观测外壳 + 源盘计时 + 基准脚本）已落地（181/181）；W8.1 P1/P2 见 §2.8。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0（可观测外壳 + 源盘计时 + 基准脚本）与 P1a（读路径三分相 + 读并行 + hazard 表）已落地，静态测试 **209/209**；P1b（源盘 OVERLAPPED 通道池）与 P2（命中快路）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -119,7 +119,14 @@
 - **开关**：`config.json` 的隐藏项 `ParallelTarget`（默认 false，界面不提供，会话启动时读一次）。false ⇒ 命令队列由库的 `SCSITarget` 管，与 W7 及以前逐行一致；true ⇒ 走 `ScsiParallelTarget`。
 - **P0（已落地）**：外壳与库的队列**同构**（单 worker、严格 FIFO），读写行为不变，只多记"排队等了多久 / 执行花了多久"；停止时在 `debug-security.log` 落一行 `[W8.1 perf]`（含回源次数/字节/均耗时）。用 `w81_bench.ps1` 做 QD 扫描、与 diskspd 端到端时延对照，回答"154 µs 里有多少是我们的层"。
 - **已知的坑**：`ISCSITarget.WriteCacheEnabled` 的 setter 只认内部的 `VirtualSCSITarget`（`as` 转换失败即静默空操作）。包了外壳以后必须**直接设内层**，否则极速模式做 RAM 写回却告诉 Windows `WCE=0`，FLUSH 不再被当回事（丢数据级别）。有回归测试。
-- **P1/P2 计划**（读路径三分相、源盘 OVERLAPPED 通道、命中快路内联）见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**，尤其 hazard 表（写等读/读等写/写代次）与"注销路径绝不取 `_ioLock`"。
+- **P1a（已落地）**：读路径拆成**相 1 查询（持 `_ioLock`）/ 相 2 回源（不持锁）/ 相 3 回填（持锁 + 写代次比对）**；`ScsiParallelTarget` 按命令类型分流——READ 走 K 个读 worker（`ParallelWorkers`，默认 4），**其余一切（写 / SYNCHRONIZE CACHE / INQUIRY）仍走单线程 FIFO**，写序与 FLUSH 屏障不变。
+  - **read-after-write**：读入队时记下"此前已入队几条非读命令"，执行前等它们全部完成（`WaitForWritesBefore`），否则读会越过前一条写拿到旧值。
+  - **写等读**：写在动源盘前等重叠的在途读注销（`InFlightIoTable`）；**注销路径绝不取 `_ioLock`**（否则死锁）。超时 30 s ⇒ 该写按 IOException 失败。
+  - **写代次**：每次源盘写完成后递增；读回填前比对，不一致就放弃回填（宁可少一次命中，不留陈旧副本）。跨 LBA 的并发写也会让别的读放弃回填——刻意保守。
+  - **队列**：用自己的 `CommandQueue`（PulseAll）。**不能用库里的 `BlockingQueue`**——它只在"空→非空"Pulse 一次，一次压进 4 条只会唤醒 1 个 worker（回归测试逮到过：4×120 ms 的读跑了 514 ms）。
+- **P1b（未做）**：源盘 `FILE_FLAG_OVERLAPPED` + N 条通道，把 `IBlockSource.MaxConcurrentIo` 提到 8。**当前它恒为 1**，所以 `ParallelIo` 实际被夹成 1：读与读之间能并行（命令级），但源盘的物理 QD 仍是 1。
+- **P2（未做）**：命中快路内联（接收线程直接回调，省两次线程跳）。
+- 计划与决策见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**。
 
 ---
 
@@ -175,7 +182,7 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **181/181**（W8.0 +18、W8.1 P0 +13），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **209/209**（W8.0 +18、W8.1 P0 +13、W8.1 P1a +28），以最新 RESULT 为准。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 

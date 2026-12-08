@@ -161,6 +161,19 @@ namespace FlyDisk.Models
         /// </summary>
         public bool ParallelTarget { get; set; }
 
+        /// <summary>
+        /// 【W8.1】读 worker 数（仅 <see cref="ParallelTarget"/> 打开时生效，夹到 [1, 16]）。
+        /// 1 = 读也只有一条 worker（退化成"只拆锁、不并行命令"）；默认 4。
+        /// </summary>
+        public int ParallelWorkers { get; set; } = 4;
+
+        /// <summary>
+        /// 【W8.1】源盘并发请求数上限（仅 <see cref="ParallelTarget"/> 打开时生效）。
+        /// 实际值 = min(本值, 块源自己声明的 <see cref="IBlockSource.MaxConcurrentIo"/>)；
+        /// 本地同步句柄目前只声明 1，等 OVERLAPPED 通道池落地后才会真正用上大于 1 的值。
+        /// </summary>
+        public int ParallelIo { get; set; } = 8;
+
         // ===== 目标设备（iSCSI target）=====
 
         /// <summary>目标 IQN（发起程序里看到的目标名）</summary>

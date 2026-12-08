@@ -42,6 +42,16 @@ namespace FlyDisk.Engine
 
         /// <summary>按字节偏移写一段（调用方保证 [offset, offset+count) 落在源内且 count &gt; 0）</summary>
         void Write(long byteOffset, byte[] data, int dataOffset, int count);
+
+        /// <summary>
+        /// 允许**同时**有多少个在途请求（W8.1）。
+        ///
+        /// 默认 1 = 串行（现状：<see cref="PhysicalDiskHandle"/> 用一个文件指针 + 同步 ReadFile，
+        /// 并发调用会互相踩指针；<see cref="RemotePeer"/> 是单 in-flight 协议，并发会打乱它）。
+        /// 缓存层据此决定源盘并发闸的大小：闸门大小 = min(配置的 ParallelIo, 本值)。
+        /// 只有真的支持并发（OVERLAPPED 通道池）的实现才返回大于 1。
+        /// </summary>
+        int MaxConcurrentIo => 1;
     }
 
     /// <summary>
