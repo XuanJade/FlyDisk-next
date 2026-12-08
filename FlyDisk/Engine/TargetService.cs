@@ -497,7 +497,7 @@ namespace FlyDisk.Engine
             if (_config.ParallelTarget)
             {
                 int readWorkers = Math.Clamp(_config.ParallelWorkers, 1, 16);
-                parallelShim = new ScsiParallelTarget(virtualTarget, readWorkers);
+                parallelShim = new ScsiParallelTarget(virtualTarget, readWorkers, _disk);
                 scsiTarget = parallelShim;
                 LogService.DebugFile($"[W8.1] 并行目标已启用：读 worker {readWorkers}（其余命令仍单线程 FIFO）");
             }
@@ -1902,7 +1902,7 @@ namespace FlyDisk.Engine
             {
                 string commands = shim == null
                     ? "命令统计：未启用并行外壳（ParallelTarget=false）"
-                    : $"命令 {shim.CommandCount} 条：排队均 {shim.AverageQueueWaitMicroseconds:F1} µs" +
+                    : $"命令 {shim.CommandCount} 条（内联 {shim.InlineHitCount}）：排队均 {shim.AverageQueueWaitMicroseconds:F1} µs" +
                       $"（峰值队列 {shim.PeakQueueDepth}），执行均 {shim.AverageExecMicroseconds:F1} µs";
 
                 string phases = disk == null

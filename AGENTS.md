@@ -127,7 +127,7 @@
   - **队列**：用自己的 `CommandQueue`，**每条命令 `Pulse` 一次**。库里的 `BlockingQueue` 只在"空→非空"Pulse 一次，一次压进 4 条只唤醒 1 个 worker（回归测试逮到过：4×120 ms 的读跑了 514 ms）；而用 `PulseAll` 又是惊群——真机实测排队 106 µs vs 执行 23 µs，改成单次 Pulse 后排队降到 13 µs、执行降到 12.9 µs（+25% 吞吐）。
 - **P1b-1 快路（已落地）**：纯 L1 命中**一次 `_ioLock` 都不取**（`TryServeFromL1`：`TryPeekL1` 内部只有 `_wheelLock`，拷贝期间槽位不会被淘汰）。前提是**写回缓冲为空**——极速模式下写回只进缓冲、不更新 L1，缓冲非空时 L1 可能是旧值，必须退回三相慢路。`WriteBackBuffer.Count` 是 `Interlocked` 维护的，无锁读安全。真机：99.95% 的读命中，这条路径是 QD 吞吐的主路。
 - **P1b-2（未做）**：源盘 `FILE_FLAG_OVERLAPPED` + N 条通道，把 `IBlockSource.MaxConcurrentIo` 提到 8。**当前它恒为 1**。真机数据说明它优先级低：整场 982 万条命令只回源 4 563 次（0.05%），源盘 QD 不是瓶颈。
-- **P2（未做）**：命中快路内联（接收线程直接回调，省两次线程跳）。
+- **P2（已落地）**：命中快路内联（`ScsiParallelTarget.TryExecuteInline`）。接收线程收到 READ 后，若 ① ≤64 KiB、② 它之前入队的非读命令都已完成、③ LUN 后端确认**整段在 L1**（写回缓冲为空 + 每块都在），就直接在接收线程上执行并回调——省掉入队与 worker 唤醒两跳。预判与执行之间块可能被淘汰，那时会退化成一次真实回源（所以限 64 KiB）；执行出异常则交回 worker 走正常路径。
 - **fork 增量（W8.1）**：实测每命令约 35 µs 里有 23 µs 落在我们代码之外（4K vs 64K 对照：固定成本 a≈35 µs、带宽 b≈2.1 ns/B）。为此在 fork 里加了两处**只加不删**的增量：
   1. `ISCSIServer.MinimumLogSeverity` / `VirtualSCSITarget.MinimumLogSeverity`：**先判级别再 `String.Format`**（上游是先格式化后丢弃，每条 PDU 2–3 次、每次 1–3 µs）；
   2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。

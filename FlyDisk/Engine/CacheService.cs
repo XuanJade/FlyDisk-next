@@ -762,6 +762,19 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
+        /// 只问"这块在不在 L1"，**不拷贝、不提升、不记统计**（W8.1 内联快路用）。
+        /// 锁内只看字典，几百纳秒；调用方据此决定要不要在接收线程上直接执行这条命令。
+        /// </summary>
+        public bool Contains(long blockIndex)
+        {
+            if (!_config.EnableMemoryCache) return false;
+            lock (_wheelLock)
+            {
+                return _blocks.ContainsKey(blockIndex);
+            }
+        }
+
+        /// <summary>
         /// 只读探测一份完整块（W7 写穿部分写合并用）：先 L1，再 L2；
         /// **不插入 L1、不记命中统计、不提升 L2 频次**。块不存在就返回 false，调用方退回“整块作废”。
         /// </summary>
