@@ -50,7 +50,15 @@ param(
     # ② 只靠 diskspd 的 -W 也不行——QD1 时几秒只读到几百个块，1.6 万块的文件根本没热；
     # ③ 用 4K 随机读预热太慢——冷的时候只有 ~190 IOPS，25 秒才覆盖 2/3。
     # 顺序读为什么可以：L2 的顺序流采样（1/16）只挡 L2，**L1 是全收的**，而命中路径主要看 L1。
+    # 预热秒数。**不要设 0**：QD1 下 10 秒只能读约 9 MB，16 MiB 工作集根本热不起来，
+    # 测出来的就是冷读盘（4K 约 4.3 ms/次 ≈ 231 IOPS），曾把它误判成代码回归。
     [int]$WarmSeconds = 3,
+    # 单次 I/O 大小（KiB）。4 = 看 IOPS 上限；64 = 看"每命令固定开销"是不是瓶颈（IOPS 不变、MB/s 翻倍）
+    [int]$BlockKb = 4,
+    # 顺序读（不加 -r）。测大块顺序吞吐时用。
+    [switch]$Seq,
+    # 走 Windows 文件缓存（不加 -Sh）。用来区分"系统缓存命中"与"真实路径"。
+    [switch]$UseOsCache,
     # 建完文件后先等一会儿：极速模式的写回窗口是 2 秒，落盘期间会推进"写代次"，
     # 把预热阶段的缓存回填全部丢掉（实测会让 QD1 在 38–59 MB/s 之间跳）。
     [int]$SettleSeconds = 8,
@@ -131,6 +139,7 @@ if ($SettleSeconds -gt 0) {
 if ($WarmSeconds -gt 0) {
     Write-Host ("预热：{0} 秒 64K 顺序读（-Sh，绕过系统缓存），把工作集灌进 L1…" -f $WarmSeconds) -NoNewline
     $warmArgs = @("-b64K", "-o8", "-t1", "-d$WarmSeconds", "-w0", "-Sh", "$testFile")
+    # 预热固定用 64K 顺序读：与测量的块大小无关，只负责把工作集读进 L1
     $warmOut = & $diskspd @warmArgs 2>&1 | Out-String
     $warmIops = '?'
     foreach ($line in ($warmOut -split "\r?\n")) {
@@ -152,10 +161,10 @@ $rows = @()
 foreach ($depth in $Qd) {
     $raw = Join-Path $runDir ("qd{0}.txt" -f $depth)
     # -r 随机（不写就是顺序）；-Sh = 关软缓存 + 写透（等价 -Suw）；-L 时延；-W 预热（不计入统计）
-    $diskspdArgs = @(
-        "-b4K", "-o$depth", "-t1", "-d$Seconds", "-w0", "-r",
-        "-Sh", "-L", "-W$WarmupSec", "$testFile"
-    )
+    $ioPattern = if ($Seq) { @() } else { @("-r") }
+    $cacheFlags = if ($UseOsCache) { @() } else { @("-Sh") }
+    $diskspdArgs = @("-b$($BlockKb)K", "-o$depth", "-t1", "-d$Seconds", "-w0") +
+                   $ioPattern + $cacheFlags + @("-L", "-W$WarmupSec", "$testFile")
 
     Write-Host ("  跑 QD={0} ..." -f $depth) -NoNewline
     $out = & $diskspd @diskspdArgs 2>&1 | Out-String
