@@ -136,7 +136,11 @@
   2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。
   3. **发送攒批（按字节封顶）**：`ProcessSendQueue` 从队列里攒响应、用 `Socket.Send(IList<ArraySegment<byte>>)` 一次发出；队列空就立即发（QD1 延迟不受影响）。**上限是 16 条 或 64 KiB，谁先到就发**——真机 A/B：一次发 1 MiB 会拖慢大块传输（1 MiB 顺序 QD1 从 331 掉到 119 MB/s），而 4K 响应攒满 16 条恰好就是 64 KiB。收发缓冲各 1 MiB。当前：**1 MiB 顺序 QD1 327 MB/s、4K 随机 QD32 30.9k IOPS、4K 随机 QD1 10.0k IOPS**。
   上游版权头未改；改动处统一带 `// FlyDisk 增量` 注释。
-- **当前天花板**：QD64 约 45–52k IOPS 时，接收线程 16.8 µs/PDU、执行 8.8 µs、发送 19.5 µs（含批内摊薄）。**下一个瓶颈是接收线程**（每 PDU 的解析与分配）；QD1 则是纯延迟问题（端到端 ~95–100 µs，我们进程内只占 ~26 µs）。
+- **接收线程的分段实测（2026-12-08）**：`接收 21.3 µs（解析 0.8 / 校验 1.1 / 分发 1.4 / 入队 19.6）`。
+  **结论：瓶颈不是 PDU 解析，而是我们自己 `QueueCommand` 里的入队**——旧实现 `lock` + `Monitor.Pulse`，4 个读 worker 同时抢，形成锁车队。
+  已改成 `ConcurrentQueue`（无锁入队）+ `SemaphoreSlim`（每次入队放一个名额，语义与"每条命令 pulse 一次"一致，不惊群也不丢唤醒）。
+  教训：改之前先分段量，别照直觉去优化 `DequeuePDU` 的分配——那一段只占 0.8 µs。
+- **当前天花板**：QD64 约 45–52k IOPS 时，接收线程 ~21 µs/PDU（其中入队占 19.6 µs，改无锁后待复测）、执行 8.8 µs、发送 ~27 µs。QD1 则是纯延迟问题（端到端 ~95–100 µs，我们进程内只占 ~26 µs）。
 - 计划与决策见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**。
 
 ---
