@@ -74,6 +74,30 @@ if ($TestDir) {
 }
 $sizeBytes = [int64]$SizeMB * 1MB
 
+# 自己预建测试文件，**不用 diskspd 的 -c**：它的创建路径在部分卷（实测 F: 便携机械盘）
+# 会返回 error 5，而预建好的文件它能正常读写。
+# ⚠ 必须**真的写一遍**：只 SetLength 的话文件有效数据长度仍是 0，NTFS 对未写过的地方直接补零返回，
+#   配上 -Su/-Sh 就成了"内存速度"的假数据（实测 4K QD1 报出 17.6 万 IOPS / 690 MB/s）。
+Write-Host ("准备测试文件 {0} ({1} MiB，这一步会真的写到盘上)…" -f $testFile, $SizeMB)
+$stream = [System.IO.File]::Open($testFile, [System.IO.FileMode]::Create,
+                                 [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+try
+{
+    $chunk = New-Object byte[] (1MB)
+    [long]$remaining = $sizeBytes
+    while ($remaining -gt 0)
+    {
+        $n = [int][Math]::Min([long]$chunk.Length, $remaining)
+        $stream.Write($chunk, 0, $n)
+        $remaining -= $n
+    }
+    $stream.Flush($true)
+}
+finally
+{
+    $stream.Dispose()
+}
+
 Write-Host "== W8.1 QD 扫描 ==" -ForegroundColor Cyan
 Write-Host ("卷 {0}  工作集 {1} MiB  每档 {2} 秒  QD {3}" -f $volume, $SizeMB, $Seconds, ($Qd -join ', '))
 Write-Host ("输出 {0}" -f $runDir)
@@ -83,7 +107,7 @@ foreach ($depth in $Qd) {
     $raw = Join-Path $runDir ("qd{0}.txt" -f $depth)
     # -r 随机（不写就是顺序）；-Sh = 关软缓存 + 写透（等价 -Suw）；-L 时延；-W 预热（不计入统计）
     $diskspdArgs = @(
-        "-c$sizeBytes", "-b4K", "-o$depth", "-t1", "-d$Seconds", "-w0", "-r",
+        "-b4K", "-o$depth", "-t1", "-d$Seconds", "-w0", "-r",
         "-Sh", "-L", "-W$WarmupSec", "$testFile"
     )
 

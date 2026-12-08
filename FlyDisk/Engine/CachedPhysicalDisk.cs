@@ -954,6 +954,8 @@ namespace FlyDisk.Engine
                 int totalBytes = (int)totalBytesLong;
                 long requestEnd = requestStart + totalBytes;
 
+                Interlocked.Increment(ref _parallelReads);
+
                 var result = new byte[totalBytes];
                 long firstBlock = requestStart / BlockSize;
                 long lastBlock = (requestEnd - 1) / BlockSize;
@@ -1074,7 +1076,6 @@ namespace FlyDisk.Engine
 
                 Interlocked.Increment(ref _readCommands);
                 Interlocked.Add(ref _readSectors, sectorCount);
-                Interlocked.Increment(ref _parallelReads);
                 return result;
             }
             finally

@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0（可观测外壳 + 源盘计时 + 基准脚本）与 P1a（读路径三分相 + 读并行 + hazard 表）已落地，静态测试 **209/209**；P1b（源盘 OVERLAPPED 通道池）与 P2（命中快路）见 §2.8。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0（可观测外壳 + 源盘计时 + 基准脚本）与 P1a（读路径三分相 + 读并行 + hazard 表）已落地，静态测试 **211/211**；P1b（源盘 OVERLAPPED 通道池）与 P2（命中快路）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -182,7 +182,7 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **209/209**（W8.0 +18、W8.1 P0 +13、W8.1 P1a +28），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **211/211**（W8.0 +18、W8.1 P0 +13、W8.1 P1a +30），以最新 RESULT 为准。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
