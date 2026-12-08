@@ -501,7 +501,7 @@ namespace FlyDisk.Engine
                 // W8.1：写回批次同样要在动源盘前等在途读离开，写完推进代次。
                 WaitForOverlappingReads(runStart, runStart + runBlocks - 1);
                 SourceWrite(runOffset, run, 0, runBytes);
-                _hazards.BumpGeneration();
+                _hazards.RecordWrite(runStart, runStart + runBlocks - 1);
 
                 for (int i = 0; i < runBlocks; i++)
                 {
@@ -1112,7 +1112,10 @@ namespace FlyDisk.Engine
                 // ── 相 3（持锁）：代次没变才回填（变了 = 期间有源盘写，数据可能已过期）
                 lock (_ioLock)
                 {
-                    if (_hazards.Generation == generation)
+                    // 只有"与本次读区间重叠"的写才让回填作废。
+                    // 用全局代次会把其他 LBA 的写（例如写回线程正在落盘）也算进来，
+                    // 结果是一有写在落盘，缓存就再也热不起来（真机实测顺序读掉到 53 MB/s）。
+                    if (!_hazards.HasOverlappingWriteSince(generation, firstBlock, lastBlock))
                     {
                         foreach (FilledRun run in filled)
                         {
@@ -1373,7 +1376,7 @@ namespace FlyDisk.Engine
                 try
                 {
                     SourceWrite(offset, data, 0, data.Length);
-                    _hazards.BumpGeneration();
+                    _hazards.RecordWrite(firstBlock, lastBlock);
                 }
                 catch
                 {

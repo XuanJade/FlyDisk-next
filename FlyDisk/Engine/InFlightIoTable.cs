@@ -45,6 +45,15 @@ namespace FlyDisk.Engine
             public long EndBlock;
         }
 
+        // FlyDisk 增量（W8.1）：**最近写过的区间**环形表。
+        // 之前只有一个全局"写代次"：任何一次源盘写都会让所有读放弃回填，
+        // 于是写回线程一落盘，缓存就再也不热（真机实测：顺序读真实路径 53 MB/s，
+        // 比裸盘的 127 还慢，因为每个读都在回源）。改成按区间判定后，
+        // 只有"与本次读重叠"的写才让这次回填作废。
+        private const int RecentWriteCapacity = 1024;
+        private readonly (long Seq, long Start, long End)[] _recentWrites = new (long, long, long)[RecentWriteCapacity];
+        private int _recentWritePos;
+
         private readonly object _lock = new();
         private readonly List<ReadEntry> _reads = new();
         private long _generation;
@@ -112,10 +121,46 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>源盘写完一次（在 <c>_ioLock</c> 内调用）后递增代次</summary>
+        /// <summary>源盘写完一次（在 <c>_ioLock</c> 内调用）后递增代次（不记区间；兼容旧调用）</summary>
         public void BumpGeneration()
         {
-            lock (_lock) _generation++;
+            lock (_lock)
+            {
+                _generation++;
+                Monitor.PulseAll(_lock);
+            }
+        }
+
+        /// <summary>
+        /// 记录一段刚写完的源盘区间（在 <c>_ioLock</c> 内调用）。
+        /// 读回填前用 <see cref="HasOverlappingWriteSince"/> 判断"这期间有没有写过我这片"。
+        /// </summary>
+        public void RecordWrite(long startBlock, long endBlock)
+        {
+            lock (_lock)
+            {
+                _generation++;
+                _recentWrites[_recentWritePos] = (_generation, startBlock, endBlock);
+                _recentWritePos = (_recentWritePos + 1) % RecentWriteCapacity;
+                Monitor.PulseAll(_lock);
+            }
+        }
+
+        /// <summary>
+        /// 自 <paramref name="generation"/> 之后，是否有写区间与 [startBlock, endBlock] 重叠。
+        /// 有 ⇒ 这次读拿到的数据可能已被覆盖，**不要回填**；没有 ⇒ 正常回填。
+        /// </summary>
+        public bool HasOverlappingWriteSince(long generation, long startBlock, long endBlock)
+        {
+            lock (_lock)
+            {
+                foreach ((long Seq, long Start, long End) entry in _recentWrites)
+                {
+                    if (entry.Seq == 0 || entry.Seq <= generation) continue;
+                    if (entry.Start <= endBlock && entry.End >= startBlock) return true;
+                }
+                return false;
+            }
         }
     }
 }
