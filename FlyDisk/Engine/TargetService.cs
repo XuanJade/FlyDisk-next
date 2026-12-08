@@ -1944,7 +1944,11 @@ namespace FlyDisk.Engine
                 string transport = server == null
                     ? string.Empty
                     : $"；接收 {server.ReceivedPduCount} 条 均 {server.AverageReceiveMicroseconds:F1} µs" +
-                      $"；发送 {server.SentPduCount} 条 均 {server.AverageSendMicroseconds:F1} µs";
+                      $"（解析 {server.AverageParseMicroseconds:F1} / 校验 {server.AverageValidateMicroseconds:F1}" +
+                      $" / 分发 {server.AverageDispatchMicroseconds:F1} / 入队 {server.AverageQueueMicroseconds:F1}）" +
+                      $"；发送 {server.SentPduCount} 条 均 {server.AverageSendMicroseconds:F1} µs" +
+                      $"（取响应 {server.AverageDequeueMicroseconds:F1} / 空判 {server.AveragePeekMicroseconds:F1}" +
+                      $" / 组包 {server.AverageBuildMicroseconds:F1} / 送 {server.AverageSendMicroseconds:F1}）";
 
                 LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{phases}{hits}{transport}{source}");
             }

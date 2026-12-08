@@ -44,8 +44,19 @@ namespace ISCSI.Server
         public Severity MinimumLogSeverity = Severity.Information;
 
         private long _receiveTicks;
+
+        // FlyDisk 增量（W8.1 接收瘦身）：把接收路径拆成四段，回答"16.8 µs 花在哪"
+        private long _parseTicks;      // DequeuePDU：解析 + 建 PDU 对象
+        private long _validateTicks;   // ValidateCommandNumbering
+        private long _dispatchTicks;   // GetReadyToTransferPDUs + RunningSCSICommands
+        private long _queueTicks;      // target.QueueCommand
         private long _receiveCount;
         private long _sendTicks;
+
+        // FlyDisk 增量（W8.1 发送瘦身）：把发送循环拆成四段，回答"19.7 µs 花在哪"
+        private long _dequeueTicks;   // 从 SendQueue 取响应（含阻塞等待）
+        private long _peekTicks;      // state.SendQueue.Count 的空判断
+        private long _buildTicks;     // SetStatSN / ExpCmdSN + response.GetBytes()
         private long _sendCount;
 
         /// <summary>本服务器处理过的 PDU 数（含命令与数据）</summary>
@@ -54,11 +65,22 @@ namespace ISCSI.Server
         /// <summary>单个 PDU 从解析到分发完成的平均微秒数</summary>
         public double AverageReceiveMicroseconds => AverageMicroseconds(ref _receiveTicks, ReceivedPduCount);
 
+        /// <summary>接收路径四段平均耗时（微秒/PDU）：解析、命令号校验、分发、入队</summary>
+        public double AverageParseMicroseconds => AverageMicroseconds(ref _parseTicks, ReceivedPduCount);
+        public double AverageValidateMicroseconds => AverageMicroseconds(ref _validateTicks, ReceivedPduCount);
+        public double AverageDispatchMicroseconds => AverageMicroseconds(ref _dispatchTicks, ReceivedPduCount);
+        public double AverageQueueMicroseconds => AverageMicroseconds(ref _queueTicks, ReceivedPduCount);
+
         /// <summary>本服务器发出的 PDU 数</summary>
         public long SentPduCount => Interlocked.Read(ref _sendCount);
 
         /// <summary>单条响应「组包 + socket.Send」的平均微秒数</summary>
         public double AverageSendMicroseconds => AverageMicroseconds(ref _sendTicks, SentPduCount);
+
+        /// <summary>发送路径四段平均耗时（微秒/PDU）：取响应、空判断、组包、socket 发送</summary>
+        public double AverageDequeueMicroseconds => AverageMicroseconds(ref _dequeueTicks, SentPduCount);
+        public double AveragePeekMicroseconds => AverageMicroseconds(ref _peekTicks, SentPduCount);
+        public double AverageBuildMicroseconds => AverageMicroseconds(ref _buildTicks, SentPduCount);
 
         private static double AverageMicroseconds(ref long ticksField, long count)
         {
@@ -360,7 +382,9 @@ namespace ISCSI.Server
                 ISCSIPDU pdu = null;
                 try
                 {
+                    long parseBegin = Stopwatch.GetTimestamp();
                     pdu = buffer.DequeuePDU();
+                    Interlocked.Add(ref _parseTicks, Stopwatch.GetTimestamp() - parseBegin);
                 }
                 catch (Exception ex)
                 {
@@ -387,7 +411,9 @@ namespace ISCSI.Server
                     }
                     else
                     {
+                        long validateBegin = Stopwatch.GetTimestamp();
                         bool valid = ValidateCommandNumbering(pdu, state);
+                        Interlocked.Add(ref _validateTicks, Stopwatch.GetTimestamp() - validateBegin);
                         if (valid)
                         {
                             // FlyDisk 增量：把"解析 + 分发"这段单独计时，回答"每命令固定开销里
@@ -430,10 +456,10 @@ namespace ISCSI.Server
         /// 但对 1 MiB 响应是净亏（一次 1 MiB 的 WSASend 让接收端无法流水，131 → 331 MB/s 差 2.8 倍）。
         /// 所以按字节封顶：小响应攒批，大响应切成 256 KiB 一批。
         /// </summary>
-        private static readonly int SendBatchBytes = ReadEnvInt("FLYDISK_SEND_BATCH_BYTES", 256 * 1024);
+        private static readonly int SendBatchBytes = ReadEnvInt("FLYDISK_SEND_BATCH_BYTES", 64 * 1024);
 
         /// <summary>FlyDisk 增量：收发缓冲大小，环境变量 FLYDISK_SOCKBUF 可覆盖（0 = 用系统默认）。</summary>
-        private static readonly int SocketBufferBytes = ReadEnvInt("FLYDISK_SOCKBUF", 0);
+        private static readonly int SocketBufferBytes = ReadEnvInt("FLYDISK_SOCKBUF", 1 << 20);
 
         private static int ReadEnvInt(string name, int fallback)
         {
@@ -450,7 +476,10 @@ namespace ISCSI.Server
             while (true)
             {
                 ISCSIPDU response;
-                if (!state.SendQueue.TryDequeue(out response))
+                long dequeueBegin = Stopwatch.GetTimestamp();
+                bool gotFirst = state.SendQueue.TryDequeue(out response);
+                Interlocked.Add(ref _dequeueTicks, Stopwatch.GetTimestamp() - dequeueBegin);
+                if (!gotFirst)
                 {
                     return;
                 }
@@ -461,6 +490,7 @@ namespace ISCSI.Server
 
                 while (true)
                 {
+                    long buildBegin = Stopwatch.GetTimestamp();
                     PDUHelper.SetStatSN(response, state.ConnectionParameters.StatSN);
                     if (state.Session != null)
                     {
@@ -479,6 +509,7 @@ namespace ISCSI.Server
                     byte[] pduBytes = response.GetBytes();
                     buffers.Add(new ArraySegment<byte>(pduBytes));
                     batchBytes += pduBytes.Length;
+                    Interlocked.Add(ref _buildTicks, Stopwatch.GetTimestamp() - buildBegin);
 
                     if (response is LogoutResponsePDU)
                     {
@@ -492,12 +523,18 @@ namespace ISCSI.Server
                         break;
                     }
 
-                    if (buffers.Count >= SendBatchSize || batchBytes >= SendBatchBytes ||
-                        state.SendQueue.Count == 0)
+                    long peekBegin = Stopwatch.GetTimestamp();
+                    bool queueEmpty = state.SendQueue.Count == 0;
+                    Interlocked.Add(ref _peekTicks, Stopwatch.GetTimestamp() - peekBegin);
+
+                    if (buffers.Count >= SendBatchSize || batchBytes >= SendBatchBytes || queueEmpty)
                     {
                         break;
                     }
-                    if (!state.SendQueue.TryDequeue(out response))
+                    dequeueBegin = Stopwatch.GetTimestamp();
+                    bool gotNext = state.SendQueue.TryDequeue(out response);
+                    Interlocked.Add(ref _dequeueTicks, Stopwatch.GetTimestamp() - dequeueBegin);
+                    if (!gotNext)
                     {
                         break;
                     }
