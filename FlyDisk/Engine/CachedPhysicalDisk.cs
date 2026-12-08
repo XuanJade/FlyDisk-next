@@ -390,14 +390,32 @@ namespace FlyDisk.Engine
                 // 避免一次 2 GiB 的积压把读延迟拖到秒级。批与批之间失败则留给下一拍。
                 while (!_flushStop)
                 {
-                    bool wrote;
+                    // FlyDisk 增量（W8.1）：**源写放到锁外**。
+                    // 之前整批 4 MiB 都在 _ioLock 里写（机械盘上 ~30 ms），期间所有读连"查缓存"
+                    // 都进不来——真机实测 4K 随机 QD32 掉到 91 IOPS、排队 10–38 ms。
+                    // 现在：锁内取批 → 锁外写源盘（hazard 表保证读写不交错）→ 锁内提交。
+                    List<KeyValuePair<long, byte[]>>? batch;
                     try
                     {
                         lock (_ioLock)
                         {
                             if (_closed) return;
-                            wrote = FlushBatchLocked(MaxFlushBatchBytes);
+                            batch = TakeWriteBackBatchLocked(MaxFlushBatchBytes);
                         }
+                    }
+                    catch (Exception ex)
+                    {
+                        // 取批失败（双写守卫冻结 / 缓冲异常）：脏块仍在缓冲里，稍后重试。
+                        // **绝不能把异常漏出这条线程**——后台线程未捕获异常会带走整个进程。
+                        LogService.DebugFile($"写回线程取批失败（保留脏块，稍后重试）：{ex.Message}");
+                        Thread.Sleep(500);
+                        break;
+                    }
+                    if (batch == null || batch.Count == 0) break;
+
+                    try
+                    {
+                        if (!WriteBatchToSource(batch)) break;
                     }
                     catch (Exception ex)
                     {
@@ -407,7 +425,10 @@ namespace FlyDisk.Engine
                         break;
                     }
 
-                    if (!wrote) break;
+                    lock (_ioLock)
+                    {
+                        CommitWrittenBatchLocked(batch);
+                    }
                     Thread.Sleep(1);
                 }
             }
@@ -452,6 +473,97 @@ namespace FlyDisk.Engine
             if (batch.Count == 0) return false;
             WriteBatchLocked(batch);
             return true;
+        }
+
+        /// <summary>锁内：从写回缓冲取一批脏块（引用，不复制）</summary>
+        private List<KeyValuePair<long, byte[]>>? TakeWriteBackBatchLocked(long maxBytes)
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null || buffer.Count == 0) return null;
+            if (WritesBlocked)
+            {
+                throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
+            }
+
+            int maxBlocks = Math.Max(1, (int)Math.Min(int.MaxValue, maxBytes / BlockSize));
+            List<KeyValuePair<long, byte[]>> batch = buffer.Take(maxBlocks);
+            return batch.Count == 0 ? null : batch;
+        }
+
+        /// <summary>
+        /// **锁外**把一批脏块写进源盘（W8.1）。
+        /// 每段连续块：先等在途读离开源盘 → 写 → 登记写区间（让并发读的回填作废）。
+        /// 返回 false = 双写守卫已冻结，放弃本批（脏块留在缓冲里，停止时按"放弃"处理）。
+        /// </summary>
+        private bool WriteBatchToSource(List<KeyValuePair<long, byte[]>> batch)
+        {
+            if (WritesBlocked) return false;
+
+            int index = 0;
+            while (index < batch.Count)
+            {
+                long runStart = batch[index].Key;
+                int runBlocks = 1;
+                while (index + runBlocks < batch.Count &&
+                       batch[index + runBlocks].Key == runStart + runBlocks &&
+                       (long)(runBlocks + 1) * BlockSize <= MaxFlushBatchBytes)
+                {
+                    runBlocks++;
+                }
+
+                long runOffset = runStart * BlockSize;
+                long runEndOffset = runOffset + (long)runBlocks * BlockSize;
+                int runBytes = runEndOffset <= Size ? runBlocks * BlockSize : (int)(Size - runOffset);
+                if (runBytes <= 0)
+                {
+                    index += runBlocks;
+                    continue;
+                }
+
+                byte[] run = new byte[runBytes];
+                int copied = 0;
+                for (int i = 0; i < runBlocks && copied < runBytes; i++)
+                {
+                    int count = Math.Min(BlockSize, runBytes - copied);
+                    Buffer.BlockCopy(batch[index + i].Value, 0, run, copied, count);
+                    copied += count;
+                }
+
+                // 读写交错保护：写之前等与这段重叠的在途读离开（它们不持 _ioLock，等在锁外是安全的）
+                WaitForOverlappingReads(runStart, runStart + runBlocks - 1);
+                SourceWrite(runOffset, run, 0, runBytes);
+                _hazards.RecordWrite(runStart, runStart + runBlocks - 1);
+                Interlocked.Increment(ref _writeBackFlushes);
+                index += runBlocks;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 锁内提交一批已落盘的脏块：从缓冲移除并刷新缓存副本。
+        /// **只有"缓冲里还是我刚写下去的那一份"才刷新**——期间同一块若又被新的写替换过，
+        /// 旧数据绝不能覆盖缓存（TryRemove 的返回值就是干这个的）。
+        /// </summary>
+        private void CommitWrittenBatchLocked(List<KeyValuePair<long, byte[]>> batch)
+        {
+            WriteBackBuffer? buffer = _writeBack;
+            if (buffer == null) return;
+
+            foreach ((long blockIndex, byte[] data) in batch)
+            {
+                if (!buffer.TryRemove(blockIndex, data)) continue;   // 期间被新写替换：留给下一批
+                try
+                {
+                    _cache.UpdateBlock(blockIndex, data, 0);
+                }
+                catch (Exception ex)
+                {
+                    LogService.DebugFile($"写回落盘后刷新缓存失败（改为作废）：{ex.Message}");
+                    try { _cache.InvalidateRange(blockIndex, 1); } catch { /* 缓存故障已记录 */ }
+                }
+            }
+
+            if (_journal != null && buffer.Count == 0) _journal.Reset();
         }
 
         /// <summary>

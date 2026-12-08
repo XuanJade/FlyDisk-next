@@ -133,13 +133,21 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>落盘成功后移除。带 <paramref name="expected"/> 防止误删同块号的新缓冲。</summary>
-        public void Remove(long blockIndex, byte[] expected)
+        public void Remove(long blockIndex, byte[] expected) => TryRemove(blockIndex, expected);
+
+        /// <summary>
+        /// 落盘成功后移除，并告诉调用方"这块还是不是我刚写下去的那一份"。
+        /// 返回 false = 期间同一块又被新的写替换过（预期不符），调用方**不能**拿旧数据去刷缓存。
+        /// 现在源写是在 <c>_ioLock</c> 外做的，这个判定是必需的。
+        /// </summary>
+        public bool TryRemove(long blockIndex, byte[] expected)
         {
-            if (!_blocks.TryGetValue(blockIndex, out byte[]? data)) return;
-            if (!ReferenceEquals(data, expected)) return;
+            if (!_blocks.TryGetValue(blockIndex, out byte[]? data)) return false;
+            if (!ReferenceEquals(data, expected)) return false;
             _blocks.Remove(blockIndex);
             Interlocked.Add(ref _bytes, -_blockSize);
             Interlocked.Decrement(ref _count);
+            return true;
         }
     }
 }

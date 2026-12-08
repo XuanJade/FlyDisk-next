@@ -92,7 +92,8 @@
 
 - 安全模式写直透物理盘（`FILE_FLAG_WRITE_THROUGH`）；写后按块处置：整块覆盖 `UpdateBlock`（只刷已有副本，W1），残缺首尾块作废。
 - **W7 部分写合并（2026-12-07）**：写穿模式非整块覆盖时，块已在 L1/L2 则源写前 `CacheService.TryPeekBlock` 取旧整块打补丁，源写成功后 `UpdateBlock`；未命中不新建、仍作废。512 B/非对齐写不再踢掉整块；写回模式由 `WriteBackLocked` 天然覆盖。
-- **W6-2 RAM 写回**：`Write=Deferred` 建 `WriteBackBuffer`（块号→整块）；写只拼块立即返回；读先查缓冲；部分写读旧块打补丁。脏上限 `min(物理内存/8,2 GiB)`（下限 max(64 块,64 MiB)），超限同步刷一批背压。后台每 `DeferredWindowMs`（默认 2000 ms）按 LBA 合并 ≤4 MiB 落盘；FLUSH/FUA 同步；落盘后刷新缓存副本，失败作废；盘尾只写 Size 内字节。`StopCore` 在 Close 后、判空闲/账本前 `DrainWrites`，失败保留重试，绝不带脏块退出。WCE 只在 Deferred 上报 1。双写守卫冻结后 `Flush` 拒绝写源、`Drain` 放弃脏块并落脏账本。
+- **W6-2 RAM 写回**：`Write=Deferred` 建 `WriteBackBuffer`（块号→整块）；写只拼块立即返回；读先查缓冲；部分写读旧块打补丁。脏上限 `min(物理内存/8,2 GiB)`（下限 max(64 块,64 MiB)），超限同步刷一批背压。后台每 `DeferredWindowMs`（默认 2000 ms）按 LBA 合并 ≤4 MiB 落盘；FLUSH/FUA 同步；落盘后刷新缓存副本，失败作废；盘尾只写 Size 内字节。
+  **W8.1 增量**：后台落盘的**源写已移出 `_ioLock`**（锁内取批 → 锁外写源盘 → 锁内提交）。之前整批 4 MiB 都在锁里写（机械盘 ~30 ms），期间所有读连查缓存都进不来：真机实测 4K 随机 QD32 掉到 91 IOPS、排队 10–38 ms。提交时用 `WriteBackBuffer.TryRemove(block, expected)` 判定"这块还是不是我写下去的那一份"，被新写替换过的不刷新缓存。`StopCore` 在 Close 后、判空闲/账本前 `DrainWrites`，失败保留重试，绝不带脏块退出。WCE 只在 Deferred 上报 1。双写守卫冻结后 `Flush` 拒绝写源、`Drain` 放弃脏块并落脏账本。
 - **W6-3 写回日志**：极速+有 L2 卷+用户勾选；`<L2目录>\wb.journal`，32 B 头 + 记录头(24 B)+整块数据+CRC32；写前 `Flush(true)` 成功才确认；启动 target 前重放，作废对应 L1/L2，强制脏账本；半条/CRC 不符截掉；源盘落盘后截回文件头；L2 清空一并删除；写日志失败停止接收新写。**组提交未做**（单线程串行无收益；待并行 target 后评估）。
   **性能口径（2026-12-07 修复）**：日志文件**绝不能用 `FileOptions.WriteThrough` 打开**——它按单次 `Write` 生效，逐块写 = 每 4 KiB 一次同步设备写，1 MiB 记录要 250 ms（4 MB/s 封顶，真机 CDM SEQ 写 3.3 MB/s 的根因）。现为“多次 Write + 一条记录一次 `Flush(true)`”，确认仍在 fsync 之后，耐久性不变；实测 1 MiB 记录 5.5 ms（190 MB/s）。见 `docs/W6-3_写回日志性能修复_记录.md`。
 
