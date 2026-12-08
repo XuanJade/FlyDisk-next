@@ -187,14 +187,17 @@ namespace ISCSI.Server
             clientSocket.NoDelay = true;
             // FlyDisk 增量：加大收发缓冲。发送线程是单线程，缓冲太小会让它每条响应都在流控上等，
             // 真机实测每条 4K 响应 37.6 us，其中大头就是这次等待。
-            try
+            if (SocketBufferBytes > 0)
             {
-                clientSocket.SendBufferSize = 1 << 20;
-                clientSocket.ReceiveBufferSize = 1 << 20;
-            }
-            catch (SocketException)
-            {
-                // 设不上就用系统默认，不影响功能
+                try
+                {
+                    clientSocket.SendBufferSize = SocketBufferBytes;
+                    clientSocket.ReceiveBufferSize = SocketBufferBytes;
+                }
+                catch (SocketException)
+                {
+                    // 设不上就用系统默认，不影响功能
+                }
             }
             state.ClientSocket = clientSocket;
             Thread senderThread = new Thread(delegate()
@@ -414,8 +417,21 @@ namespace ISCSI.Server
             }
         }
 
-        /// <summary>FlyDisk 增量：一次 Send 最多捎带多少条响应（scatter-gather，省系统调用与流控往返）。</summary>
-        private const int SendBatchSize = 16;
+        /// <summary>
+        /// FlyDisk 增量：一次 Send 最多捎带多少条响应（scatter-gather，省系统调用与流控往返）。
+        /// **1 = 关闭攒批**（每条响应一次 Send），用来对照"攒批是否拖慢大块传输"。
+        /// 可用环境变量 FLYDISK_SEND_BATCH 覆盖（不用重新编译就能做 A/B）。
+        /// </summary>
+        private static readonly int SendBatchSize = ReadEnvInt("FLYDISK_SEND_BATCH", 1);
+
+        /// <summary>FlyDisk 增量：收发缓冲大小，环境变量 FLYDISK_SOCKBUF 可覆盖（0 = 用系统默认）。</summary>
+        private static readonly int SocketBufferBytes = ReadEnvInt("FLYDISK_SOCKBUF", 0);
+
+        private static int ReadEnvInt(string name, int fallback)
+        {
+            string? text = Environment.GetEnvironmentVariable(name);
+            return int.TryParse(text, out int value) && value >= 0 ? value : fallback;
+        }
 
         private void ProcessSendQueue(ConnectionState state)
         {
