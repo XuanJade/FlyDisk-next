@@ -44,6 +44,18 @@ param(
     [int]$Seconds = 30,
     [int[]]$Qd = @(1, 2, 4, 8, 16, 32, 64),
     [int]$WarmupSec = 2,
+    # 正式测之前的预热：用 diskspd 自己**顺序读**整个文件（-Sh 绕过 Windows 文件缓存），把工作集灌进 L1。
+    # 三个坑都踩过了：
+    # ① 用 .NET FileStream 顺序读没用——刚写过的文件会被系统文件缓存直接命中，FlyDisk 看不到读；
+    # ② 只靠 diskspd 的 -W 也不行——QD1 时几秒只读到几百个块，1.6 万块的文件根本没热；
+    # ③ 用 4K 随机读预热太慢——冷的时候只有 ~190 IOPS，25 秒才覆盖 2/3。
+    # 顺序读为什么可以：L2 的顺序流采样（1/16）只挡 L2，**L1 是全收的**，而命中路径主要看 L1。
+    [int]$WarmSeconds = 3,
+    # 建完文件后先等一会儿：极速模式的写回窗口是 2 秒，落盘期间会推进"写代次"，
+    # 把预热阶段的缓存回填全部丢掉（实测会让 QD1 在 38–59 MB/s 之间跳）。
+    [int]$SettleSeconds = 8,
+    # 复用已存在的测试文件（不再重建）。重建会触发写回排空与杀软扫描，实测让结果多出 ±25% 抖动。
+    [switch]$ReuseFile,
     [string]$Tag = 'run',
     [string]$OutDir,
     # 测试文件放哪个目录（必须在该卷上）。默认放在卷根；卷根不可写（非管理员 / 系统卷）时传一个可写目录。
@@ -78,6 +90,17 @@ $sizeBytes = [int64]$SizeMB * 1MB
 # 会返回 error 5，而预建好的文件它能正常读写。
 # ⚠ 必须**真的写一遍**：只 SetLength 的话文件有效数据长度仍是 0，NTFS 对未写过的地方直接补零返回，
 #   配上 -Su/-Sh 就成了"内存速度"的假数据（实测 4K QD1 报出 17.6 万 IOPS / 690 MB/s）。
+$needCreate = $true
+if ($ReuseFile -and (Test-Path $testFile)) {
+    $len = (Get-Item $testFile).Length
+    if ($len -eq $sizeBytes) {
+        $needCreate = $false
+        Write-Host ("复用测试文件 {0}（{1} MiB）" -f $testFile, $SizeMB)
+    }
+}
+
+if (-not $needCreate) { $SettleSeconds = 0 }
+else {
 Write-Host ("准备测试文件 {0} ({1} MiB，这一步会真的写到盘上)…" -f $testFile, $SizeMB)
 $stream = [System.IO.File]::Open($testFile, [System.IO.FileMode]::Create,
                                  [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
@@ -96,6 +119,29 @@ try
 finally
 {
     $stream.Dispose()
+}
+}
+
+if ($SettleSeconds -gt 0) {
+    Write-Host ("等写回排空：{0} 秒…" -f $SettleSeconds) -NoNewline
+    Start-Sleep -Seconds $SettleSeconds
+    Write-Host ' 好'
+}
+
+if ($WarmSeconds -gt 0) {
+    Write-Host ("预热：{0} 秒 64K 顺序读（-Sh，绕过系统缓存），把工作集灌进 L1…" -f $WarmSeconds) -NoNewline
+    $warmArgs = @("-b64K", "-o8", "-t1", "-d$WarmSeconds", "-w0", "-Sh", "$testFile")
+    $warmOut = & $diskspd @warmArgs 2>&1 | Out-String
+    $warmIops = '?'
+    foreach ($line in ($warmOut -split "\r?\n")) {
+        if ($line -match '^\s*total:\s*(.*)$') {
+            $cells = ($Matches[1] -split '\|') | ForEach-Object { $_.Trim() }
+            if ($cells.Count -ge 4) { $warmIops = $cells[3] }
+            break
+        }
+    }
+    Write-Host (" 预热 {0} IOPS" -f $warmIops)
+    Start-Sleep -Seconds 2
 }
 
 Write-Host "== W8.1 QD 扫描 ==" -ForegroundColor Cyan
@@ -178,5 +224,9 @@ if (Test-Path $log) {
     }
 }
 
-Remove-Item -Path $testFile -ErrorAction SilentlyContinue
-Write-Host ("删除测试文件：{0}" -f $testFile)
+if ($ReuseFile) {
+    Write-Host ("保留测试文件（-ReuseFile）：{0}" -f $testFile)
+} else {
+    Remove-Item -Path $testFile -ErrorAction SilentlyContinue
+    Write-Host ("删除测试文件：{0}" -f $testFile)
+}
