@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0、P1a（读路径三分相 + 读并行 + hazard 表）、P1b-1（L1 无锁快路）已落地，静态测试 **220/220**；P1b-2（源盘 OVERLAPPED）与 P2（接收线程内联）见 §2.8。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0、P1a（读路径三分相 + 读并行 + hazard 表）、P1b-1（L1 无锁快路）、fork 侧日志门禁与发送攒批已落地，静态测试 **225/225**；P1b-2（源盘 OVERLAPPED）与 P2（接收线程内联）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -131,7 +131,7 @@
 - **fork 增量（W8.1）**：实测每命令约 35 µs 里有 23 µs 落在我们代码之外（4K vs 64K 对照：固定成本 a≈35 µs、带宽 b≈2.1 ns/B）。为此在 fork 里加了两处**只加不删**的增量：
   1. `ISCSIServer.MinimumLogSeverity` / `VirtualSCSITarget.MinimumLogSeverity`：**先判级别再 `String.Format`**（上游是先格式化后丢弃，每条 PDU 2–3 次、每次 1–3 µs）；
   2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。
-  3. **发送攒批**：`ProcessSendQueue` 从队列里最多攒 16 条响应、用 `Socket.Send(IList<ArraySegment<byte>>)` 一次发出；队列空就立即发（QD1 延迟不受影响）。配合收发缓冲各 1 MiB，**发送均 37.6 → 19.5 µs，QD32 101 → 158 MB/s（+53%）、QD64 118 → 188 MB/s（+59%）**。
+  3. **发送攒批（按字节封顶）**：`ProcessSendQueue` 从队列里攒响应、用 `Socket.Send(IList<ArraySegment<byte>>)` 一次发出；队列空就立即发（QD1 延迟不受影响）。**上限是 16 条 或 64 KiB，谁先到就发**——真机 A/B：一次发 1 MiB 会拖慢大块传输（1 MiB 顺序 QD1 从 331 掉到 119 MB/s），而 4K 响应攒满 16 条恰好就是 64 KiB。收发缓冲各 1 MiB。当前：**1 MiB 顺序 QD1 327 MB/s、4K 随机 QD32 30.9k IOPS、4K 随机 QD1 10.0k IOPS**。
   上游版权头未改；改动处统一带 `// FlyDisk 增量` 注释。
 - **当前天花板**：QD64 约 45–52k IOPS 时，接收线程 16.8 µs/PDU、执行 8.8 µs、发送 19.5 µs（含批内摊薄）。**下一个瓶颈是接收线程**（每 PDU 的解析与分配）；QD1 则是纯延迟问题（端到端 ~95–100 µs，我们进程内只占 ~26 µs）。
 - 计划与决策见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**。
@@ -190,7 +190,7 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **220/220**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **225/225**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5），以最新 RESULT 为准。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
