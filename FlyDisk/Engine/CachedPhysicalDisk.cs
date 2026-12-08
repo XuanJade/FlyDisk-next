@@ -1191,6 +1191,11 @@ namespace FlyDisk.Engine
 
                     if (misses.Count == 0)
                     {
+                        // 全命中（L1/L2/写回缓冲任一路径）：计时同样要累加——
+                        // 否则"相 1 = 0.0 µs"会掩盖真实开销（这一版就踩过）。
+                        Interlocked.Add(ref _phase1Ticks, Stopwatch.GetTimestamp() - phaseBegin);
+                        Interlocked.Add(ref _phase2Ticks, 0);
+                        Interlocked.Add(ref _phase3Ticks, 0);
                         Interlocked.Increment(ref _readCommands);
                         Interlocked.Add(ref _readSectors, sectorCount);
                         Interlocked.Increment(ref _readFullHitCommands);

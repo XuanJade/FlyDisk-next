@@ -1923,6 +1923,22 @@ namespace FlyDisk.Engine
                       $"；写源 {disk.SourceWritesTotal} 次 共 {disk.SourceWriteBytesTotal / 1048576.0:F1} MiB" +
                       $"，均 {disk.AverageSourceWriteMicroseconds:F1} µs";
 
+                // 块级命中分布：L1 命中 / L1 未命中 / L2 命中 —— 用来判定"到底是谁在服务这些读"
+                string hits = string.Empty;
+                CacheStats? snapshot = null;
+                if (disk != null && _cache != null)
+                {
+                    try
+                    {
+                        var s = new CacheStats();
+                        _cache.FillSnapshot(s);
+                        snapshot = s;
+                        hits = $"；块 L1 命中 {s.L1HitBlocksTotal} / 未命中 {s.L1MissBlocksTotal}" +
+                               $" / L2 命中 {s.SsdHitBlocksTotal}";
+                    }
+                    catch { /* 统计读不到不影响停止 */ }
+                }
+
                 // fork 侧的两个计数器：一条命令在我们这层之外还花了多少（接收解析 / 组包+发送）
                 ISCSIServer? server = _server;
                 string transport = server == null
@@ -1930,7 +1946,7 @@ namespace FlyDisk.Engine
                     : $"；接收 {server.ReceivedPduCount} 条 均 {server.AverageReceiveMicroseconds:F1} µs" +
                       $"；发送 {server.SentPduCount} 条 均 {server.AverageSendMicroseconds:F1} µs";
 
-                LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{phases}{transport}{source}");
+                LogService.DebugFile($"[W8.1 perf] {commands}{fastPath}{phases}{hits}{transport}{source}");
             }
             catch (Exception ex)
             {
