@@ -2,7 +2,7 @@
 
 本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
 **路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
-> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交；W8.1 的 P0、P1a（读路径三分相 + 读并行 + hazard 表）、P1b-1（L1 无锁快路）、fork 侧日志门禁与发送攒批已落地，静态测试 **225/225**；P2（接收线程内联，试过但回退）、P1b-2（源盘 OVERLAPPED）与接收线程瘦身见 §2.8。
+> 当前进度：W2–W7 已完成；W8.0 停止安全门已提交（真机用例 1–4 通过）；W8.1 的 P0、P1a、P1b-1、接收/发送无锁化与 fork 攒批已落地，静态测试 **225/225**；远程功能已整体下线（§2.5）。P1b-2（源盘 OVERLAPPED）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -26,8 +26,8 @@
 
 | 层 | 命名空间 | 主要内容 |
 |---|---|---|
-| 界面层 | `FlyDisk` | `Form1`（启停/状态栏/菜单/日志/L2 预检）、`Settings`、`Inspector`、`RemoteForm`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program` |
-| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`RemotePeer`/`RemoteProtocol`、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1） |
+| 界面层 | `FlyDisk` | `Form1`（启停/状态栏/菜单/日志/L2 预检）、`Settings`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program` |
+| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1） |
 | 模型层 | `FlyDisk.Models` | `DiskConfig`/`DiskModeConfig`/`CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
 | 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
 | 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
@@ -60,7 +60,7 @@
 - **自动挂载**：MSiSCSI 服务在跑 → AddPortal → Login；只清理本程序会话/门户，不停系统服务。`IsInformationalSession=false`、`IsPersistent=false`。登录失败 = 启动失败，引导关闭「启用自动 iSCSI 登录」后重试手动挂载。
 - **源盘联机起步/克隆盘只读恢复**：源盘刚脱机后发 `IOCTL_DISK_UPDATE_PROPERTIES`，避免克隆盘被判冗余路径；克隆盘仍只读时 `TryOnline(isClone:true)` 先清只读位再联机；只对克隆盘做。
 - **运行期双写守卫（W3）**：每 2 秒复核源盘仍脱机 + 同签名在线盘（排除本会话克隆盘）；命中 `BlockWrites` 冻结写路径（SCSI Medium Error），读放行，只告警不自动停服。启动由 `PhysicalDiskHandle.Open` 自动脱机，失败拒绝启动。
-- **多盘同时加速**：一块盘 = 一个 `TargetService`；每块盘一份 `DiskConfig.Clone()`，端口 = 配置端口+序号、IQN 加后缀；每盘独立 L2。全成或全不成，失败聚合一次弹窗；副本检查按会话级，克隆盘失败先摘 iSCSI 会话再停 target；整套重试只针对 `IscsiCloneCheckException`。远程仍单会话且与本地互斥。
+- **多盘同时加速**：一块盘 = 一个 `TargetService`；每块盘一份 `DiskConfig.Clone()`，端口 = 配置端口+序号、IQN 加后缀；每盘独立 L2。全成或全不成，失败聚合一次弹窗；副本检查按会话级，克隆盘失败先摘 iSCSI 会话再停 target；整套重试只针对 `IscsiCloneCheckException`。
 - **关机/注销**：走 `TryStopForShutdown()`——不做“有连接就拒绝”，卷刷写尽力而为，绝不外抛；只落诊断日志。
 
 ### 2.2 L1（内存缓存）
@@ -83,7 +83,7 @@
 - **预热（W5）**：仅极速、默认开；延迟 10 秒，优先 L2 freq≥2，无则全部 L2 块（最多前 1M 块），约 100 MB/s 只读 L2、只填 L1；未命中不回源/不写 L2；与读写共用 `_ioLock`；停止/冻结取消并等待。状态栏/日志显示进度；配置 `EnablePreheat`、`PreheatDelaySeconds`、`PreheatRateMBps`、每盘 `PreheatEnabled`。
 - **L2 元数据内存守卫（W4）**：58 B/槽 + 40 B/ghost；超物理内存 10% 拒绝启动；UI 预检与构造函数双守；ghost 数先 long 再夹 int；L2 管理的索引估算与 5% 规则口径一致。
 - 旧布局 `<卷根>\FlyDisk.Cache\cache.dat|index.bin` 不再支持：启动扫描并询问删除；“否”=退出。
-- 每盘 `L2Disks` 条目：`DiskIdentity/OwnerHash/Enabled/CacheVolume/MaxBytes`；旧 `EnableSsdCache` 等只用于远程兜底。
+- 每盘 `L2Disks` 条目：`DiskIdentity/OwnerHash/Enabled/CacheVolume/MaxBytes`；旧 `EnableSsdCache`/`SsdCachePath`/`SsdCacheMaxBytes` 仅保留兼容（已无读者）。
 - 启动预检顺序：配置完整性 → 同卷容量合计 → 容器归属 → 账本可信 → 容量超限/变化。本次不用 L2 但留着可信账本时，`ConfirmL2LedgerUnused` 只改身份戳让账本失效（保留文件），拒绝则中止。账本缩放按位置截断/保留并弹窗确认。容量不足阻止启动（保留 1 GiB 空闲）；多盘同卷按合计上限校验；运行期扩 Slab 前也查剩余空间。
 - **校验/修复（`L2Verify.cs`）**：绝不构造 `SsdCacheService`（构造会轮换身份戳）；槽位数以盘上记录为准；源盘只读+保持脱机；只回写 L2 容器；按容器头归属散列收窄候选；打开前 UI 先做占用检查。
 - **L2 运行期 IO 故障**：停用 L2、读回源、写失败作废受影响映射、未登记新槽退回空闲；本次停止跳过账本提交，下次要求校验/重建；源写失败可能已部分完成，作废整个请求涉及的 L1/L2 范围。
@@ -97,10 +97,13 @@
 - **W6-3 写回日志**：极速+有 L2 卷+用户勾选；`<L2目录>\wb.journal`，32 B 头 + 记录头(24 B)+整块数据+CRC32；写前 `Flush(true)` 成功才确认；启动 target 前重放，作废对应 L1/L2，强制脏账本；半条/CRC 不符截掉；源盘落盘后截回文件头；L2 清空一并删除；写日志失败停止接收新写。**组提交未做**（单线程串行无收益；待并行 target 后评估）。
   **性能口径（2026-12-07 修复）**：日志文件**绝不能用 `FileOptions.WriteThrough` 打开**——它按单次 `Write` 生效，逐块写 = 每 4 KiB 一次同步设备写，1 MiB 记录要 250 ms（4 MB/s 封顶，真机 CDM SEQ 写 3.3 MB/s 的根因）。现为“多次 Write + 一条记录一次 `Flush(true)`”，确认仍在 fsync 之后，耐久性不变；实测 1 MiB 记录 5.5 ms（190 MB/s）。见 `docs/W6-3_写回日志性能修复_记录.md`。
 
-### 2.5 远程形态（实验性）
+### 2.5 远程形态（**已下线**，2026-12-08）
 
-- `RemotePeer` 对称对端，一条 TCP、配对→服务、单 in-flight、心跳 5s/30s、块读写沉默等待+重连重发；协议 `RCDH/RCDQ/RCDS/RCDP` v1；只有握手 10s 超时，传输无请求超时。
-- 重连主动权在拨号方；比较必须用重连前设备描述。监听/Accept 循环只在监听器真关时退出，其它异常记日志 continue；帧先查长度再分配，超限断开。大读写按 1 MiB 分段。入口必须弹“不保证可用/数据安全”警告（默认取消）。
+- 原「远程加速」已整体移除（提交 `31013e2`、`4d7d1ba`）：删除 `RemotePeer`/`RemoteProtocol`/`RemoteForm`、
+  远程菜单与 `0.0.0.0:10808` 监听、设置页「远程」分组、`DiskConfig.RemoteListenPort`/`RemotePeerAddress`
+  与 31 个本地化键；`Session.IsRemote` 特例一并消失，**主线只剩本地盘一种形态**。
+- 源码归档在仓库外 `D:\机械增压\归档\远程功能_20261208\`；理由与范围见 `docs/远程功能下线_施工计划.md`。
+- **将来若要做远程缓存，用标准 iSCSI initiator 作块源（对接任意 target），不要自建私有协议。**
 
 ### 2.6 诊断与日志
 
@@ -108,7 +111,7 @@
 
 ### 2.7 双模式
 
-- 每盘 `DiskModes`：`DiskIdentity + Mode(safe/speed) + JournalEnabled + DeferredWindowMs`；无条目=安全，远程固定安全。
+- 每盘 `DiskModes`：`DiskIdentity + Mode(safe/speed) + JournalEnabled + DeferredWindowMs`；无条目=安全。
 - 解析：`Form1.BuildSessionConfig` 按身份生成 `RuntimePolicy`，`TargetService` 传给 Cache/L2/Disk；无 policy 回落安全。
 - 读侧已生效：L1 水位、L2 保守线/ghost、顺序流采样、极速 read-around（只填 L1）。
 - 模式 UI：菜单“模式”和“L2 管理”；只写极速条目，未接旧条目保留；运行中菜单置灰，下次启动生效。状态栏“安全 N · 极速 M”；检查器列模式/读写策略/日志。
@@ -175,7 +178,7 @@ D:\机械增压\FlyDisk\
 ├── FlyDisk.ISCSI/          # W6-1 fork：ISCSI/ + Utilities/，LGPL-3.0
 ├── FlyDisk/                # 主程序 + 引擎
 │   ├── FlyDisk.slnx / FlyDisk.csproj / app.manifest
-│   ├── Form1.cs / Settings.cs / Inspector.cs / RemoteForm.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
+│   ├── Form1.cs / Settings.cs / Inspector.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
 │   ├── L2Verify.cs / HelpDocument.cs / 帮助文档.html / UpdateService.cs / Program.cs
 │   ├── Engine/ Models/ Theming/ Localization/ Licenses/ icons/
 │   └── bin/ obj/ .vs/      # 生成产物，禁止手改
