@@ -185,14 +185,6 @@ namespace FlyDisk.Models
         /// <summary>监听端口（iSCSI 标准端口 3260）</summary>
         public int ListenPort { get; set; } = 3260;
 
-        // ===== 远程形态 =====
-
-        /// <summary>开放远程服务时的监听端口（默认 10808）。与 iSCSI 的 ListenPort 是两个独立端口</summary>
-        public int RemoteListenPort { get; set; } = 10808;
-
-        /// <summary>上次配对的对端地址（`主机:端口`）——只是地址输入框的记忆</summary>
-        public string RemotePeerAddress { get; set; } = string.Empty;
-
         // ===== 双模式（每盘）=====
 
         /// <summary>

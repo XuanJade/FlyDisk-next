@@ -61,7 +61,6 @@ namespace FlyDisk.Engine
         private PhysicalDiskHandle? _device;
 
         /// <summary>当前块源（本地 = 上面的句柄；远程 = 协议客户端）。缓存与 LUN 后端只认它</summary>
-        private IBlockSource? _source;
 
         /// <summary>当前块源的描述：INQUIRY 上报与统计展示都取自它（**不区分形态**）</summary>
         private BlockSourceInfo? _sourceInfo;
@@ -382,53 +381,9 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>
-        /// 【远程形态】启动：块源是协议客户端（对端那块盘）。
-        ///
-        /// 本地那一整串启动校验（系统盘 / 程序所在盘 / 可移动介质 / 机械盘 / 缓存目录同盘）**全部不适用**——
-        /// 本地根本没有源盘。取而代之的校验（协议版本、远端身份 / 容量 / 扇区）已在配对与选盘阶段完成，
-        /// 见 后续待办.md 第一节的"客户端形态特有的分流"。
-        ///
-        /// **L2 账本的"清空 / 校验"同样由 UI 预检负责**（本地与远程共用同一份本地 L2）。
-        /// </summary>
-        public EngineResult StartRemote(IBlockSource remoteSource, BlockSourceInfo remoteInfo)
-        {
-            lock (_lifecycleLock)
-            {
-                EngineResult pending = EnsureCleanupComplete();
-                if (!pending.Ok) return pending;
-                return StartRemoteCore(remoteSource, remoteInfo);
-            }
-        }
-
-        private EngineResult StartRemoteCore(IBlockSource remoteSource, BlockSourceInfo remoteInfo)
-        {
-            if (IsRunning) return EngineResult.Success;
-
-            LogService.TraceFileLoggingEnabled = _config.TraceFileLogging;
-
-            _diskIdentity = null;   // 远程没有本地 L2 条目 ⇒ 按最小块
-            try
-            {
-                _geometry = BlockGeometry.Minimal(remoteInfo.BytesPerSector, remoteInfo.SizeBytes);
-                LogService.DebugFileSession($"启动（远程）：{remoteInfo.Model}，序列号 {remoteInfo.SerialNumber}，" +
-                                            $"{(double)remoteInfo.SizeBytes / 1024 / 1024 / 1024:F1} GiB，" +
-                                            $"{remoteInfo.BytesPerSector} B/扇区 × {_geometry.Value.SectorsPerBlock} 扇区/块");
-
-                return RunWithSource(remoteSource, remoteInfo);
-            }
-            catch
-            {
-                // 远程形态没有"盘的状态"要恢复，但要把已建起来的缓存 / LUN / target 收干净
-                StopCore(restoreDeviceState: false);
-                throw;
-            }
-        }
-
-        /// <summary>两种形态**共同**的部分：建缓存 → 建 LUN 后端 → 起 target。它不碰块源的打开与关闭</summary>
+        /// <summary>启动：建缓存 → 建 LUN 后端 → 起 target。它不碰块源的打开与关闭</summary>
         private EngineResult RunWithSource(IBlockSource source, BlockSourceInfo info)
         {
-            _source = source;
             _sourceInfo = info;
             _journalReplayFailed = false;
 
@@ -436,7 +391,7 @@ namespace FlyDisk.Engine
             _geometry = geometry;
 
             // 策略由 Form1.BuildSessionConfig 按盘解析一次；TargetService 只消费，不再解释模式字符串。
-            // 远程 / 直接构造 TargetService 的路径没有 RuntimePolicy 时回落到安全模式。
+            // 直接构造 TargetService 的路径（测试）没有 RuntimePolicy 时回落到安全模式。
             CachePolicy policy = _config.RuntimePolicy ?? CachePolicy.For(null, _config);
             _cache = new CacheService(_config, info, geometry, policy);
             string? journalPath = ResolveJournalPath(info, policy);
@@ -1024,7 +979,6 @@ namespace FlyDisk.Engine
             _cache = null;
 
             // 远程形态：**这里不碰块源**——"停止加速"只结束 iSCSI 这一层，配对与连接必须保留。
-            _source = null;
             _sourceInfo = null;
             _device = null;
             _cloneDiskNumbers.Clear();

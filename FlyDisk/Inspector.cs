@@ -254,7 +254,10 @@ namespace FlyDisk
         {
             BlockSourceInfo? info = engine.SourceInfo;
             if (engine.LocalDiskNumber < 0 || info == null)
-                return Locale.T("insp.b.remoteTarget");
+            {
+                // 本地形态不会走到这里（会话一定有盘号）；留个不含远程文案的兜底
+                return info?.Model ?? string.Empty;
+            }
 
             // 加速中的源盘一定是脱机的：盘符槽写「脱机」，型号 / 容量照常给
             return DiskText.Full(engine.LocalDiskNumber, info.Model, info.SizeBytes,

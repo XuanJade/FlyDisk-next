@@ -62,9 +62,8 @@ namespace FlyDisk
             public bool Preselect;
 
             public PhysicalDiskInfo? Local;
-            public RemoteDiskInfo? Remote;
 
-            /// <summary>盘身份串（本地盘；远程为空）——查它自己的 L2 缓存落在哪块盘上</summary>
+            /// <summary>盘身份串——查它自己的 L2 缓存落在哪块盘上</summary>
             public string Identity = string.Empty;
 
             /// <summary>与其它已勾选盘无关的固定拦截原因（只读 / 系统盘 / 程序盘 / 分页文件盘 / 无身份）</summary>
@@ -137,9 +136,6 @@ namespace FlyDisk
 
         /// <summary>是否多选（「启动加速」同时选多块盘用）</summary>
         private readonly bool _multiSelect;
-
-        /// <summary>远程形态：用户选定的对端磁盘；取消时为 null</summary>
-        public RemoteDiskInfo? SelectedRemoteDisk { get; private set; }
 
         /// <summary>【本地形态】</summary>
         /// <param name="disks">已枚举好的本机物理盘</param>
@@ -301,43 +297,6 @@ namespace FlyDisk
                 if (string.Equals(identities[i], identity, StringComparison.Ordinal)) return true;
             }
             return false;
-        }
-
-        /// <summary>【远程形态】列出**对端**磁盘</summary>
-        /// <param name="disks">对端刚才报过来的清单</param>
-        /// <param name="identityToPreselect">上次用的那块对端盘（若这一轮还在，就默认选中它）</param>
-        public PickerForm(IReadOnlyList<RemoteDiskInfo> disks, string identityToPreselect,
-            string okTextKey = "common.ok")
-            : this("selectDisk.title.remote")
-        {
-            _okTextKey = okTextKey;
-            _ok.Text = Locale.T(_okTextKey);
-
-            int preselect = -1;
-            for (int i = 0; i < disks.Count; i++)
-            {
-                RemoteDiskInfo info = disks[i];
-                double gib = (double)info.SizeBytes / 1024 / 1024 / 1024;
-
-                _entries.Add(new Entry
-                {
-                    Remote = info,
-                    Selectable = true,
-                    Text = $"{info.DisplayName}",
-                    // 对端盘不做本地那套硬拦判定（能不能用由对端决定），所以整段都是普通行
-                    Detail = new List<DetailLine>
-                    {
-                        new(Locale.T("selectDisk.remote.detail",
-                            gib.ToString("F1"),
-                            info.BytesPerSector,
-                            Locale.T(info.Rotational ? "selectDisk.rotational" : "selectDisk.nonRotational")), false)
-                    }
-                });
-
-                if (identityToPreselect.Length > 0 && info.Identity == identityToPreselect) preselect = i;
-            }
-
-            FinishFill(preselect >= 0 ? new List<int> { preselect } : new List<int>());
         }
 
         /// <summary>
@@ -818,7 +777,6 @@ namespace FlyDisk
                 if (index < 0 || index >= _entries.Count || !_entries[index].Selectable) return;
 
                 SelectedDisk = _entries[index].Local;
-                SelectedRemoteDisk = _entries[index].Remote;
             }
 
             DialogResult = DialogResult.OK;
