@@ -446,10 +446,26 @@ namespace FlyDisk.Engine
             if (blockSize != _blockSize)
                 throw new InvalidOperationException(Locale.T("l2v.err.indexHeaderBad"));
             // 容器与索引记的槽数**可以不同**：中途缩放过、且那次没正常关服时，容器头已按新容量重写、
-            // 而索引还是更早那次的快照。索引里的槽号必然 < 索引的槽数，所以**只要不超过容器记的槽数**
-            // 就仍然全在容器范围内、照样可校验（与主装载的缩放口径一致）；真超过才说明容器被换过/被截断，拒绝。
-            if (slotCount <= 0 || slotCount > _slotCount)
+            // 而索引还是更早那次的快照。
+            //  · 索引槽数 ≤ 容器槽数：全部槽都在容器范围内，照常校验；
+            //  · 索引槽数 > 容器槽数：容器**被截断过**（容量改小后按新尺寸重建）。此时仍可校验——
+            //    指向容器范围外的槽按"越界"丢弃（与主装载 TryLoadIndex 的缩容口径一致），
+            //    范围内的槽照常与源盘比对。
+            //    以前这里直接拒绝：于是"一次异常关机 + 容器曾缩容"就只能清空整层缓存
+            //    （真机 2026-12-09 踩到：索引 3 932 160 槽 @4 KiB、容器 1 966 080 槽）。
+            if (slotCount <= 0)
                 throw new InvalidOperationException(Locale.T("l2v.err.indexSlotCount", slotCount, _slotCount));
+
+            // **只在"索引比容器大"这一种特征下容忍越界槽**：它是"容器被截断"的签名。
+            // 反方向（索引 ≤ 容器）还出现越界槽号，说明账本正文被改过，仍按损坏拒绝。
+            bool tolerateTruncatedSlots = slotCount > _slotCount;
+            if (tolerateTruncatedSlots)
+            {
+                LogService.DebugFile(
+                    $"L2 校验：索引记 {slotCount} 槽、容器只有 {_slotCount} 槽（容器被截断过）" +
+                    "⇒ 按容器容量校验，超出范围的槽条目丢弃。");
+            }
+            int droppedSlots = 0;
 
             // 身份戳：索引里记的是"上次正常关服那一刻"的戳，容器头是"上次开机时轮换的"戳。
             // 两者不符 = **上次没有正常关服**；本次校验干净时由 ConfirmLedger 把状态写回 Clean。
@@ -488,8 +504,16 @@ namespace FlyDisk.Engine
                         long block = br.ReadInt64();
                         br.ReadByte();   // 标志位（freq / 保留位）：与校验无关
 
-                        if (slot < 0 || slot >= _slotCount)
+                        if (slot < 0)
                             throw new InvalidOperationException(Locale.T("l2v.err.indexSlotOutOfRange", slot));
+                        if (slot >= _slotCount)
+                        {
+                            // 越界槽：只有"容器被截断"时才容忍（见上面的 tolerateTruncatedSlots）
+                            if (!tolerateTruncatedSlots)
+                                throw new InvalidOperationException(Locale.T("l2v.err.indexSlotOutOfRange", slot));
+                            droppedSlots++;
+                            continue;
+                        }
                         if (block < 0)
                             throw new InvalidOperationException(Locale.T("l2v.err.indexBlockInvalid", block));
                         if (slotSeen[slot])
@@ -506,6 +530,17 @@ namespace FlyDisk.Engine
                     for (int i = 0; i < ghostCount; i++) br.ReadInt64();
 
                     bodyHash = body.Hash;
+                }
+
+                if (droppedSlots > 0)
+                {
+                    // 截断后只校验容器范围内的槽：把数组收到实际保留的条目数
+                    _occupied = n;
+                    Array.Resize(ref blocks, n);
+                    Array.Resize(ref slots, n);
+                    LogService.DebugFile(
+                        $"L2 校验：丢弃 {droppedSlots} 个越界槽条目（索引 {slotCount} 槽 > 容器 {_slotCount} 槽），" +
+                        $"本次只校验容器范围内的 {n} 块。");
                 }
 
                 byte[] trailer = new byte[8];
