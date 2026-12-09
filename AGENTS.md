@@ -55,7 +55,7 @@
   **强制停止一律落脏账本**（`StopCore(forceDirtyLedger:true)`），分支框加 ⚠️ 丢数据警告；**关机**只尽力刷（2 s 预算、不拒绝），刷不干净落脏账本；**启动失败清理** `Stop(verifyVolumes:false)` 不跑此门。纯判定在 `CloneVolumeStopGate.IsQuiet` / `DecideStoppedLedger`，有直接测试（W8.0 新增 18 项）。
   **真机 6 条用例已于 2026-12-09 全部跑完**（记录见 `docs/W8.0_停止安全门_真机验收记录.md`）：安全属性全部通过——
   写入中拒绝、强制停止落脏账本、关机走"尽力刷 2 秒"超时分支、下次启动拒绝盲信并靠逐块校验修回 16 279 块。
-  遗留一个"安全但不可恢复"的缺陷：L2 账本与容器槽位数不一致时校验不可用、只能清空（见 `TODO.md`）。
+  当日暴露并修复了一个"安全但不可恢复"的缺陷：容器被缩容截断后校验不可用、只能清空（见 §2.3 与 `TODO.md`）。
 - **脏账本不碰容器**：`CommitLedger(Dirty)` 只写 `index.bin`，不 Flush、不 Dispose 容器（可能仍有命令写容器）。
 - **停止失败 → 三分支**：检查占用/强制停止/确认；失败原因区分登出失败、另有发起程序连接、在途未结束、**VolumeBusy**。设备忙 `0xEFFF0040` 是 Windows 因占用拒绝移除设备，不是登出 API 坏；分支框先扫克隆盘占用（最多 3 个进程），完整清单落日志。扫描覆盖**裸卷** `\Device\HarddiskVolumeN` 与**裸盘** `\Device\HarddiskN\DRN`；不自动杀进程。W3 守卫**绝不探测克隆盘**（探测前跳过源盘/克隆盘，`Interlocked` 单飞），否则每 2 秒一份裸盘句柄会让停止一直设备忙。
 - **占用查询**：菜单入口，只列联机盘；进度可取消；结果只读可复制。实现 `Engine/HandleScan/`（Handle2，MIT）+ `Engine/VolumeOccupancy.cs`；只对 File 类型句柄查名字，跳过本进程。
