@@ -1,0 +1,280 @@
+// Copyright (C) 2026 youke1686 (https://github.com/youke1686)
+//
+// This file is part of FlyDisk.
+//
+// FlyDisk is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// FlyDisk is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using FlyDisk.Localization;
+using Microsoft.Win32.SafeHandles;
+
+namespace FlyDisk.Engine
+{
+    /// <summary>
+    /// 【W8.0 停止安全门】克隆卷刷写的结果分类。
+    ///
+    /// 判定为什么必须由"刷写结果 + 静默窗口"两段组成：<see cref="Ok"/> 只说明**这一刻**系统缓存已经写完，
+    /// 仍可能有程序紧接着继续写；<see cref="Timeout"/> / <see cref="OpenFailed"/> / <see cref="Busy"/>
+    /// 则连"这一刻写完了"都无法确认。两者合起来才够格摘设备。
+    /// </summary>
+    internal enum CloneVolumeFlushKind
+    {
+        /// <summary>卷已刷写完成</summary>
+        Ok = 0,
+        /// <summary>这块盘上没有任何已挂载的卷：没有文件系统缓存可丢，无需刷写</summary>
+        NoVolume = 1,
+        /// <summary>卷句柄打不开（被独占 / 权限 / 卷状态异常）：**无法确认**写入是否完成</summary>
+        OpenFailed = 2,
+        /// <summary><c>FlushFileBuffers</c> 返回失败</summary>
+        FlushFailed = 3,
+        /// <summary>超过等待预算仍未返回：**无法确认**写入是否完成</summary>
+        Timeout = 4,
+        /// <summary>上一次刷写还没退出（单飞闸），本轮不再叠一个线程</summary>
+        Busy = 5,
+    }
+
+    /// <summary>一次克隆盘刷写的结果（<see cref="Detail"/> 已本地化，可直接交界面展示）</summary>
+    internal sealed class CloneVolumeFlushResult
+    {
+        public CloneVolumeFlushResult(CloneVolumeFlushKind kind, string detail, long elapsedMs)
+        {
+            Kind = kind;
+            Detail = detail;
+            ElapsedMs = elapsedMs;
+        }
+
+        public CloneVolumeFlushKind Kind { get; }
+
+        /// <summary>失败原因（已本地化的一句话）；成功时为空串</summary>
+        public string Detail { get; }
+
+        /// <summary>本次刷写等掉的毫秒数（超时退出的那一刻也记着，供界面日志说明"停止为什么变慢"）</summary>
+        public long ElapsedMs { get; }
+    }
+
+    /// <summary>
+    /// 【W8.0】把**克隆盘上的卷**刷写一遍：让 NTFS 把还没下发的脏页真正写进盘。
+    ///
+    /// **为什么非做不可**：2026-12-07 真机事故——测速（CDM）正在往加速盘写的时候点「停止加速」，
+    /// 程序按原顺序先登出 iSCSI 会话（= 把设备从设备栈里摘掉），Windows 那边还压着一批脏页，
+    /// 于是系统日志报「磁盘 2 被意外移除」+「F:\$Mft 延迟写入失败」，卷损坏、之后测速只剩 3 MB/s。
+    /// 原判据 <c>CachedPhysicalDisk.IsIdle</c> 数的只是**我们 SCSI 层的在途命令**，对 Windows
+    /// 文件系统缓存里的脏页完全无感——所以必须用 <c>FlushFileBuffers</c> 打卷句柄（见
+    /// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers ：
+    /// 对卷句柄调用即刷该卷的所有打开文件，需管理员 + <c>GENERIC_WRITE</c>；PowerShell 的
+    /// <c>Write-VolumeCache</c> 就是它）。
+    ///
+    /// **刷写之后还要"静默窗口"**：刷写只代表某一刻已经写完，程序下一秒还能继续写。窗口判定在
+    /// <see cref="CloneVolumeStopGate"/> 里，本类只负责把"这一刻写完 / 写不完"如实报出来。
+    ///
+    /// **超时只放弃等待，不杀线程**：<c>FlushFileBuffers</c> 没有取消机制。等不到就让那个线程继续跑
+    /// （它自己释放句柄、刷完后数据反而更安全），调用方按"无法确认"拒绝停止。单飞闸保证不会为了
+    /// 重试再叠一个线程；上一个还没退出时一律返回 <see cref="CloneVolumeFlushKind.Busy"/>。
+    ///
+    /// **只刷克隆盘，绝不刷源盘**：源盘此刻已被整盘脱机 + 独占，没有卷可以刷。
+    /// </summary>
+    internal static class CloneVolumeFlush
+    {
+        /// <summary>单飞闸：0 = 空闲，1 = 有一轮刷写（可能已被超时放弃，但线程仍在跑）</summary>
+        private static int _inFlight;
+
+        /// <summary>
+        /// 刷写 <paramref name="diskNumber"/> 这块盘上的**所有卷**；最多等 <paramref name="timeoutMs"/> 毫秒。
+        /// 不抛异常：所有失败都折成 <see cref="CloneVolumeFlushResult"/> 的分类。
+        /// </summary>
+        public static CloneVolumeFlushResult FlushDisk(int diskNumber, int timeoutMs)
+        {
+            if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
+            {
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 的上一次刷写还没退出，本轮直接按「无法确认」处理");
+                return new CloneVolumeFlushResult(CloneVolumeFlushKind.Busy,
+                    Locale.T("stop.fail.flushBusy"), 0);
+            }
+
+            long begin = Environment.TickCount64;
+            var holder = new ResultHolder();
+
+            // 用 LongRunning 单独开一条线程：刷写可能要几秒，而调用方正**阻塞**在下面的 Wait 上，
+            // 丢进共享线程池容易和其他阻塞等待互相拖住（线程池注入有节流）。
+            Task task = Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    holder.Value = FlushDiskCore(diskNumber);
+                }
+                catch (Exception ex)
+                {
+                    holder.Value = new CloneVolumeFlushResult(CloneVolumeFlushKind.FlushFailed,
+                        Locale.T("stop.fail.volumeFlushException", ex.Message), Environment.TickCount64 - begin);
+                }
+                finally
+                {
+                    // 只有**线程真的结束**才放开单飞闸：超时被放弃的那一轮仍可能握着卷句柄在刷。
+                    Interlocked.Exchange(ref _inFlight, 0);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            bool finished;
+            try
+            {
+                finished = task.Wait(timeoutMs);
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 等待刷写任务时异常：{ex.Message}");
+                finished = false;
+            }
+
+            if (!finished)
+            {
+                long waited = Environment.TickCount64 - begin;
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 超过 {timeoutMs} 毫秒仍未返回，按超时处理" +
+                                     "（刷写线程继续跑，结束后自行释放句柄）");
+                return new CloneVolumeFlushResult(CloneVolumeFlushKind.Timeout,
+                    Locale.T("stop.fail.volumeFlushTimeout", timeoutMs / 1000.0), waited);
+            }
+
+            return holder.Value ?? new CloneVolumeFlushResult(CloneVolumeFlushKind.FlushFailed,
+                Locale.T("stop.fail.volumeFlushException", "no result"), Environment.TickCount64 - begin);
+        }
+
+        /// <summary>刷写的实际动作：列卷 → 逐卷打开 → <c>FlushFileBuffers</c>。跑在独立线程上</summary>
+        private static CloneVolumeFlushResult FlushDiskCore(int diskNumber)
+        {
+            long begin = Environment.TickCount64;
+
+            List<VolumeOccupancy.VolumeRef> volumes = VolumeOccupancy.GetVolumePaths(diskNumber,
+                out string? locateError, out _);
+            if (volumes.Count == 0)
+            {
+                // 没有卷 = 这块盘上没有任何文件系统在跑（未格式化 / 没挂载）：没有缓存可丢，放行。
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 上没有已挂载的卷，无需刷写" +
+                                     (string.IsNullOrEmpty(locateError) ? string.Empty : $"（{locateError}）"));
+                return new CloneVolumeFlushResult(CloneVolumeFlushKind.NoVolume, string.Empty,
+                    Environment.TickCount64 - begin);
+            }
+
+            var flushed = new List<string>(volumes.Count);
+            foreach (VolumeOccupancy.VolumeRef volume in volumes)
+            {
+                using SafeFileHandle handle = OpenVolume(volume.VolumePath, out int openError);
+                if (handle.IsInvalid)
+                {
+                    LogService.DebugFile($"停止前刷写：{volume.DisplayRoot}（{volume.VolumePath}）打开失败，" +
+                                         $"错误码 {openError}");
+                    return new CloneVolumeFlushResult(CloneVolumeFlushKind.OpenFailed,
+                        Locale.T("stop.fail.volumeNoHandle", volume.DisplayRoot, openError),
+                        Environment.TickCount64 - begin);
+                }
+
+                if (!FlushFileBuffers(handle))
+                {
+                    int flushError = Marshal.GetLastWin32Error();
+                    LogService.DebugFile($"停止前刷写：{volume.DisplayRoot} 刷写失败，错误码 {flushError}");
+                    return new CloneVolumeFlushResult(CloneVolumeFlushKind.FlushFailed,
+                        Locale.T("stop.fail.volumeFlushFailed", volume.DisplayRoot, flushError),
+                        Environment.TickCount64 - begin);
+                }
+
+                flushed.Add(volume.DisplayRoot);
+            }
+
+            long elapsed = Environment.TickCount64 - begin;
+            LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 的 {flushed.Count} 个卷已刷写完成" +
+                                 $"（{elapsed} 毫秒）：{string.Join("、", flushed)}");
+            return new CloneVolumeFlushResult(CloneVolumeFlushKind.Ok, string.Empty, elapsed);
+        }
+
+        /// <summary>
+        /// 打开卷句柄：需要 <c>GENERIC_WRITE</c>（<c>FlushFileBuffers</c> 对只读句柄会失败）。
+        /// 共享方式沿用在用的口径（读/写/删全共享），**去掉名字尾部的反斜杠**——
+        /// 在 <c>\\?\</c> 前缀下带尾反斜杠会返回错误码 3（见 VolumeOccupancy.OpenVolume 的注释）。
+        /// </summary>
+        private static SafeFileHandle OpenVolume(string volumePath, out int error)
+        {
+            SafeFileHandle handle = CreateFileW(volumePath.TrimEnd('\\'),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            error = Marshal.GetLastWin32Error();
+            return handle;
+        }
+
+        /// <summary>线程里回填结果的容器（<see cref="Task"/> 没有返回值可用：要支持"超时但线程继续跑"）</summary>
+        private sealed class ResultHolder
+        {
+            public CloneVolumeFlushResult? Value;
+        }
+
+        #region Win32 API
+
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_SHARE_READ = 0x1;
+        private const uint FILE_SHARE_WRITE = 0x2;
+        private const uint FILE_SHARE_DELETE = 0x4;
+        private const uint OPEN_EXISTING = 3;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess,
+            uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+            uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+        #endregion
+    }
+
+    /// <summary>
+    /// 【W8.0 停止安全门】两条纯判定：**能不能摘设备**、**本次账本该按干净还是脏提交**。
+    ///
+    /// 单独拎出来是为了能被 <c>_测试\PR1</c> 直接覆盖：真正的刷写只能在真机上验，
+    /// 但"什么情况允许摘盘"这条规则本身必须能在没有磁盘的机器上回归。
+    /// </summary>
+    internal static class CloneVolumeStopGate
+    {
+        /// <summary>
+        /// 这块盘是否已经"写空且静止"：<see cref="CloneVolumeFlushKind.NoVolume"/> 直接算静（没有卷可丢），
+        /// 其余只有"刷写成功 + 静默窗口内零写入 + 没有在途命令"才算静。
+        /// </summary>
+        public static bool IsQuiet(CloneVolumeFlushKind flush, long writeDeltaSectors, bool idle)
+        {
+            if (flush == CloneVolumeFlushKind.NoVolume) return true;
+            if (flush != CloneVolumeFlushKind.Ok) return false;
+            return writeDeltaSectors == 0 && idle;
+        }
+
+        /// <summary>
+        /// 本次停止提交什么账本。
+        ///
+        /// * 没有 L2 ⇒ <see cref="LedgerCommit.None"/>；
+        /// * **强制停止一律脏**（W8.0）：强制 = 用户明知可能丢数据仍要立刻摘盘，此时即便某一瞬间
+        ///   "看着空闲"，也不能把 L2 标成可信——容器与索引未必自洽，宁可下次启动多校验一次；
+        /// * 其余沿用原口径：没等到空闲 / 双写守卫冻结 / 重放过写回日志 ⇒ 脏。
+        /// </summary>
+        public static LedgerCommit DecideStoppedLedger(bool forceDirtyLedger, bool hasCache, bool idle,
+            bool sourceFaulted, bool journalReplayed)
+        {
+            if (!hasCache) return LedgerCommit.None;
+            if (forceDirtyLedger || !idle || sourceFaulted || journalReplayed) return LedgerCommit.Dirty;
+            return LedgerCommit.Clean;
+        }
+    }
+}

@@ -506,8 +506,17 @@ namespace SCSI
             }
         }
 
+        /// <summary>
+        /// FlyDisk 增量（W8.1）：低于此级别的日志连格式化都不做。
+        /// 上游每条 SCSI 命令会打两条 Verbose（Executing / Reading），订阅方又没有，
+        /// 纯属每命令白白格式化两次字符串。
+        /// </summary>
+        public Severity MinimumLogSeverity = Severity.Information;
+
         public void Log(Severity severity, string message)
         {
+            if (severity > MinimumLogSeverity) return;
+
             // To be thread-safe we must capture the delegate reference first
             EventHandler<LogEntry> handler = OnLogEntry;
             if (handler != null)
@@ -518,6 +527,8 @@ namespace SCSI
 
         public void Log(Severity severity, string message, params object[] args)
         {
+            // FlyDisk 增量：先判级别，再决定要不要付 Format 的代价
+            if (severity > MinimumLogSeverity) return;
             Log(severity, String.Format(message, args));
         }
 

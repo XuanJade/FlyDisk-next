@@ -1,469 +1,262 @@
 # AGENTS.md
 
-本文件供 AI 编码代理（Agent）阅读，用于快速了解本仓库（FlyDisk）的结构、技术背景与工作规则。
-在执行任何任务前，请先完整阅读本文件并严格遵守其中的规则。
+本文件供 AI 编码代理（Agent）阅读：项目结构、关键不变量、工作规则。
+**路线与下一步（W8+）以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准**；本文件只讲工程约束，不重复路线历史。
+> 当前进度：W2–W7 已完成；**W8.0 停止安全门真机 6 条用例全部跑完**（安全属性全过，遗留一个 L2 槽位不一致缺陷见 TODO）；W8.1 的 P0、P1a、P1b-1、接收/发送无锁化与 fork 攒批已落地，静态测试 **225/225**；远程功能已整体下线（§2.5）。P1b-2（源盘 OVERLAPPED）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
-> **不得边想边改**，**不得未经确认就改动任何文件**。计划至少写清五点：**改哪些功能、每处怎么改、为什么、影响面 / 风险、需要用户敲定的具体细节**。其中需要用户敲定的具体细节部分不要使用提问工具，而是直接向用户详细说明情况，提问工具能显示的信息不多，不足以满足用户的需求。需要用户敲定的具体细节只有在确实需要的时候才有，不是必须的。
-> **用户未确认 = 一律不动手**；计划被修改后要重新确认，不能拿"上次那份计划"当授权。
-> 这条规则**优先于本文件其余所有内容**，也优先于任何"顺手改一下"的便利考虑。
+> 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
+> **用户未确认 = 一律不动手**；计划被修改后要重新确认，不能拿“上次那份计划”当授权。
+> 这条规则优先于本文件其余所有内容。
 
-***
+---
 
 ## 一、项目概述
 
-**FlyDisk** 是一款面向 **机械硬盘（HDD）** 的块级缓存加速器：用内存（L1）+ 另一块盘（L2，推荐 SSD）两级缓存，
-加速目标机械盘上的热数据；对上层交出的仍是一块**普通本地固定盘**。
+**FlyDisk** 是面向机械硬盘（HDD）的块级缓存加速器：内存 L1 + 另一块盘 L2（推荐 SSD）两级缓存，对上层仍是一块普通本地固定盘。
 
-- **形态**：单进程 WinForms 程序（`FlyDisk.exe`，`requireAdministrator`），界面与引擎同程序集。
-- **接管方式**：点「启动加速」后，程序把目标盘 **整盘脱机 + 独占打开**，再用**自研 iSCSI target**（协议层用现成库）
-  把这块盘重新暴露给 Windows（只监听 `127.0.0.1`）。Windows 照常挂上盘上原有的 NTFS 卷、盘符回来，此后读写都先过缓存层。
-- **为什么不用 WinFsp**：阶段一的 WinFsp 文件系统形态撞上驱动层硬边界（原神启动器判定"这不是正常本地卷"而灰掉按钮）。
-  换成 iSCSI 块设备后，对外是 `disk.sys` 枚举出的**真实系统级磁盘**，问题消失。阶段一的代码与第三方资料已整体归档到 `废/`
-  （**只读存档，不要在其中继续开发**）。
-- **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式仍是**写透传**（+ 写命中刷新 W1 + 块级失效）；极速模式写入先确认到 RAM（默认 2 秒窗口、脏上限 `min(1/8 物理内存, 2 GiB)`），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`，写前日志 + 崩溃重放）在 W6-3 落地，需该盘有 L2 缓存卷。
-- **使用了 L2 的盘在停止加速后保持脱机是设计，不是 bug**（盘归本程序管，跨重启的 L2 缓存才敢采信）；要还盘给系统走菜单「重新联机硬盘」。**未使用 L2 的盘**在用户主动停止成功后由界面层**自动尝试联机一次**（失败只落主界面日志，可再用菜单重试）；启动失败清理 / 克隆盘重试 / 关机路径不联机。
-- 项目处于 **Beta** 阶段，以 **GPL-3.0-or-later** 发布。
+- **形态**：单进程 WinForms（`FlyDisk.exe`，`requireAdministrator`），界面与引擎同程序集。
+- **接管**：启动时整盘脱机 + 独占打开，用自研 iSCSI target 把盘重新暴露给 Windows（只监听 `127.0.0.1`）；Windows 挂回原有 NTFS 卷，读写先过缓存层。
+- **为什么不用 WinFsp**：阶段一文件系统形态会被游戏启动器判定“不是正常本地卷”。iSCSI 块设备对外是 `disk.sys` 枚举出的真实磁盘。
+- **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式写透传；极速模式写先确认到 RAM（默认 2 秒窗口、脏上限 `min(1/8 物理内存, 2 GiB)`），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`）需该盘有 L2 卷。
+- **停止后保持脱机是设计**：使用 L2 的盘停止后保持脱机；未使用 L2 的盘在用户主动停止成功后由界面层**自动尝试联机一次**。启动失败清理/克隆盘重试/关机路径不自动联机。
+- 项目 Beta，GPL-3.0-or-later。
 
-### 单进程内的分层（命名空间）
+### 单进程分层
 
 | 层 | 命名空间 | 主要内容 |
-| --- | --- | --- |
-| 界面层 | `FlyDisk` | `Form1`（启停 + 状态栏 + 菜单 + 日志 + **L2 启动前预检**）、`Settings`（基础/高级两栏）、`Inspector`（多盘可选盘）、`RemoteForm`、`PickerForm`（通用选择框；「启动加速」的多选模式带复选框）、`L2Manage`（每盘 L2 配置表）、`ModeManage`（每盘安全/极速配置表）、`L2Verify` 的 UI 部分、`HelpDocument`、`UpdateService`、`Program` |
-| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`RemotePeer` / `RemoteProtocol`、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier` |
-| 模型层 | `FlyDisk.Models` | `DiskConfig` / `DiskModeConfig` / `CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
-| 主题层 | `FlyDisk.Theming` | `ThemeManager` / `ThemePalette` / `ThemedForm` / `ThemedTabControl` / `AppIcon` / `ShortcutIcon`（浅色 / 深色） |
-| 本地化 | `FlyDisk.Localization` | `Locale` / `LocalizationManager`（zh-CN / en-US） |
+|---|---|---|
+| 界面层 | `FlyDisk` | `Form1`（启停/状态栏/菜单/日志/L2 预检）、`Settings`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program` |
+| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1） |
+| 模型层 | `FlyDisk.Models` | `DiskConfig`/`DiskModeConfig`/`CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
+| 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
+| 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
 
-- 主按钮是一条链：「启动加速 → 取消请求 → 停止加速」。启动 = **占用检查 → 校验 → 整盘脱机 → 独占打开 → 装缓存 → 起 target →
-  `IscsiInitiator` 自动登录**；启动失败时盘默认恢复成打开前的样子，**唯一例外是克隆盘类失败**——源盘刻意保持脱机
-  （整套重试必须从脱机起步才能绕开 Windows 的"冗余路径"判定）；多盘时"全成或全不成"——本次已起来的其它会话会被停掉，
-  那些盘按既定口径**保持脱机**，可用菜单「重新联机硬盘」还回。
-- **用户可见的过程信息一律由界面层自己说**（主界面日志框 / 状态栏 / 弹窗）；引擎内部的异常、自检失败、降级处置只落盘诊断日志。
+- 主按钮链：启动加速 → 取消请求 → 停止加速。启动 = 占用检查 → 校验 → 脱机 → 独占打开 → 装缓存 → 起 target → 自动登录；启动失败默认恢复原状，**克隆盘类失败例外**（源盘保持脱机，整套重试必须从脱机起步）。多盘“全成或全不成”，已起的其它会话全部停掉并保持脱机。
+- 用户可见过程信息由界面层说；引擎异常/自检/降级只落诊断日志。
 
-***
+---
 
 ## 二、关键设计要点
 
-改动下列代码前，务必先读懂并保持这些约束。
-这些约束并不是不能改变的，只是代表项目的现状和设计思路，如果改变，需要同时对以下部分进行相应改变。
+改动下列代码前先读懂并保持约束；要改变必须同时改文档与测试。
 
 ### 2.1 目标盘与启停
 
-- **启动校验**：块大小 4 KB / 非系统盘 / 非本程序所在盘 / **非分页文件（pagefile.sys）所在盘** / 非只读 /
-  **必须有稳定身份（`型号|序列号`，无序列号直接拒绝）** 为**硬拦**；
-  机械盘、可移动介质只**警告**；L2 缓存目录必须与被加速盘**不同盘**（启动即拒绝同盘，纯写放大）。
-  分页文件盘判据统一走 `PhysicalDiskHandle.DescribeTargetDiskBlockReason`（整盘脱机会让内核换页失败，直接蓝屏 `0x7A`）。
-  身份串统一由 `PhysicalDiskHandle.DescribeIdentity` 产出（**没有**型号/容量回落；远程形态同样"无身份即拒绝"）。
-- **脱机前占用检查**（2026-11-21 新增，界面层；见 [`docs/启动前占用检查_设计与施工计划.md`](docs/启动前占用检查_设计与施工计划.md)）：
-  本地「启动加速」在选盘与 L2 配置/容量校验之后、**任何盘脱机之前**，逐盘串行调用 Handle2 扫描
-  （复用「占用查询」的进度框与结果框）。查到占用时，结果框顶部用 `DangerText` 红字标出
-  「❌硬盘被占用：…请关闭这些程序后重试」（与选盘框报错同色），关闭后分支框「继续启动 / 终止启动」；
-  扫描失败时分支框说明"不一定影响启动"，选项相同。选「继续」才检查下一块；用户终止时**没有任何盘被脱机**，
-  不做重试 / 自动复检。原本脱机的盘跳过检查（没有挂载卷可查）。
-  「校验 L2」入口在 `L2VerifyForm` 之前做同样的检查（选项「继续校验 / 终止校验」，因为 `OpenReadOnly` 同样会脱机）；
-  启动预检里触发的校验不重复检查。引擎不参与这项判断（拦截一律在 UI）。
-- **独占**：`IOCTL_DISK_SET_DISK_ATTRIBUTES`（`persist=true`）整盘脱机 + `dwShareMode=0` 独占打开。
-  脱机 / 查询用的临时探针句柄一律按 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 打开
-  （只要不许别人写就会撞上 `ERROR_SHARING_VIOLATION (32)`）；独占只由 `dwShareMode=0` 的那次打开保证。
-- **首次启动确认**：`DiskConfig.WarningAccepted` 为 `false` 时，`Program.Main` 在语言确定后、旧 L2 检查前显示
-  `WarningForm`（软件内的「使用前请知悉」副本）；点「同意并继续」才写入 `true` 并进入主界面，
-  「不同意，退出」/ 关闭窗口直接退出进程，不触碰任何磁盘状态。写入失败只会在下次启动再问一次。
-- **停止顺序（不可颠倒）**：**先确认没有发起程序还连着——有连接就拒绝停止**（判据 = 本机监听端口上还有 ESTABLISHED 的
-  TCP 连接）→ 关 LUN 后端前的**空闲预检**（`_disk.IsIdle`，最多 2 秒；不空闲即判失败，此时一个字节都没动）→
-  停 target → 关闭 LUN 后端（fence）→ 判空闲（2 秒）→ **提交账本（干净 / 脏）** → 释放（等真正空闲之后）→ 关句柄（**盘保持脱机**）。
-  自动挂载会话的登出失败时，正常停止按 **0s / 0.5s / 1s** 重试 3 次；**关机路径仍只试一次**（避免拖慢关机）。
-  **2 秒只是"干净 / 脏"的判据，不是等待的终点**：没等到就落一份**脏账本**（索引头写 `~_containerId`，下次启动要求校验），
-  然后**内联继续等**，直到真正空闲才执行释放；原"60 秒到点强制释放"已删除（会在命令仍在跑时释放 Slab 与句柄）。
-  **永不强放**：释放与关句柄必须完整执行，卡住就无限期等。此期间 `TargetService.IsStopping=true`，
-  禁止重入、改设置、校验、重新联机；强制停止开始时主界面日志会提示"可用任务管理器关闭本程序"。
-  三态差异：普通停止先做空闲预检、成功即干净账本；**强制停止**（`ForceStop`）跳过守卫与预检、超时落脏账本、
-  完成后**不自动联机**；关机与强制停止同核心。
-- **脏账本不碰容器**：`CommitLedger(Dirty)` 只写 `index.bin`，不 `FlushFileBuffers`、不 `Dispose` 容器——
-  此刻可能仍有命令在写容器，而 `FileStream` 不是线程安全的。半成品条目由下次的逐块校验作废。
-- **停止失败 → 三分支**：每块失败盘各问一次（`检查占用` / `强制停止` / `确认`，最右的"确认"= 什么都不做，
-  关闭与 Esc 同义）。`检查占用` 打开「占用查询」，默认选中该盘（加速中时是它的克隆盘），仍需用户点「开始检查」。
-  失败原因按 `EngineResult.FailureKind` 区分：登出失败（附返回码）/ 另有发起程序连接（附条数）/ 在途未结束。
-  **设备忙（`0xEFFF0040` = `ISDSC_DEVICE_BUSY_ON_SESSION`）**：Windows 拒绝在还有程序使用这块盘时移除设备，
-  这不是登出 API 坏了。分支框正文会先扫一次克隆盘（复用 `VolumeOccupancy.Scan`，**3 秒超时**，`includeSelf:true`），
-  把最多 3 个占用进程名（PID）写进正文，完整清单（含扫描口径与句柄路径）落 `debug-security.log`。
-  扫描必须同时覆盖**裸卷句柄**（`\Device\HarddiskVolumeN`）与**裸盘句柄**（`\Device\HarddiskN\DRN`）：
-  2026-12-04 实测**夸克网盘**持有裸卷、**任务管理器性能页**持有裸盘，只按“文件路径前缀”扫会得到空结果，
-  而 Windows PnP 事件里明确是这两个程序否决了设备删除。扫不到时才提示“未发现打开文件的程序（可能是磁盘级占用）”。
-  **运行期 W3 守卫绝不探测克隆盘**：`ScanProbedDisks(skip)` 在 `Probe` 之前就跳过源盘与克隆盘，
-  否则每 2 秒一份裸盘句柄会让停止时的登出一直设备忙；守卫同时用 `Interlocked` 单飞，盘忙时不允许回调叠加。
-- **占用查询**（菜单栏「占用查询」，与加速状态无关）：选盘（只列**联机**盘，加速中的标 `(加速中)`，
-  选盘框信息区底部标注 Handle2 署名）→ 进度（可取消，显示"已检查 N 个进程"）→ 结果（只读文本框，可选中复制）。
-  实现 = `Engine/HandleScan/`（并入 Handle2，MIT）+ `Engine/VolumeOccupancy.cs`（盘号 → 卷设备路径前缀），
-  判据是句柄原始名 `\Device\HarddiskVolumeN\`，与盘符/挂载点无关；只对 File 类型句柄查名字（同步管道会永久挂起），
-  并跳过本进程。
-- **弹窗模板**（`Dialogs.cs`）：T1 告知 / T2 失败 / T3 确认 / T4 分支 / T5 崩溃。T4 自绘、无默认按钮、
-  最右固定"什么都不做"、关闭与 Esc 同义；除崩溃框外全部挂 owner。正文：结论 → 空行 → 明细 → 空行 → "请…"结尾，
-  后果段用 ⚠️ 打头。禁止再直接调用 `MessageBox.Show`（崩溃兜底除外）。
-- **未使用 L2 的盘在用户主动停止后自动联机**：`Form1.StopTarget` 在某个会话（本地、非远程）`Stop()` 成功后，
-  若该会话 `Config.EnableSsdCache == false`，调用**一次** `TryReonlineDisk` 把盘还给系统（停止路径的重试只留给
-  iSCSI 登出）；失败只落主界面日志，用户可用菜单重试。启动失败清理（`StopStartedAsync`）、克隆盘整套重试与
-  关机路径**一律不联机**，盘保持脱机。
-- **关机 / 重启 / 注销**：`Form1.OnFormClosing` 会走 `TargetService.TryStopForShutdown()`。它与 `Stop()` 的**唯一区别是不做
-  "有连接就拒绝停止"的守卫**——关机时 L2 账本必须落盘，即便发起程序登不出去，也照样中止 iSCSI 服务、掐断会话再落账本。
-  该路径**绝不外抛**（抛出会被 `ThreadException` 兜住并弹窗、反卡关机），收尾只落 `debug-security.log`。
-  运行中点「停止加速」则**绝不**这样干。
-- **自动挂载**（`Engine/IscsiInitiator.cs`）：`MSiSCSI 服务在跑 → AddIScsiSendTargetPortalW → LoginIScsiTargetW`；
-  **只清理本程序的会话/门户，不停止系统 MSiSCSI 服务**。两处硬约束：`IsInformationalSession = false`（为真 PnP 不枚举 LUN）、
-  `IsPersistent = false`（为真会写持久登录、与本程序全权管生管死冲突）。
-  **登录失败 = 启动失败（不可恢复）**：`TargetService` 抛 `IscsiAutoLoginException`，整批启动终止、盘恢复成打开前的样子，
-  消息里引导用户到设置关闭「启用自动 iSCSI 登录」后重试并手动挂载。设置项 `DiskConfig.EnableAutoIscsiLogin`
-  （默认开）关闭时 target 照常 listen、不做自动登录，由用户到「iSCSI 发起程序」手动连接；
-  手动登录成功后由 `OnAuthorizationRequest` 触发同一套克隆盘检查（含一次自动联机尝试），问题写进主日志。
-- **源盘联机起步 / 克隆盘只读恢复（2026-12-04 修复）**：源盘启动时原本联机、刚被脱机后，`PhysicalDiskHandle.Open`
-  会立刻发 `IOCTL_DISK_UPDATE_PROPERTIES` 让 partmgr 丢掉"在线盘"旧属性，避免紧接着登录克隆盘时把克隆盘判成冗余路径。
-  克隆盘仍被置 `DISK_ATTRIBUTE_READ_ONLY` 时，`TryOnline(isClone:true)` 先用
-  `IOCTL_DISK_SET_DISK_ATTRIBUTES` 清掉只读位，再联机；**只对克隆盘做**，源盘绝不在这里改属性。
-- **运行期双写守卫（W3，2026-12-04 落地）**：本地会话启动后每 **2 秒**复核一次：
-  ① 用已有的独占句柄 `TryGetCurrentAttributes` 看源盘是否被系统重新联机；
-  ② 逐号 `Probe(logDetails:false)` 找同 `型号|序列号` 且在线的盘，**排除本会话克隆盘**。
-  命中即 `CachedPhysicalDisk.BlockWrites` 冻结写路径（`WriteSectors` 抛 `IOException`，库翻成 SCSI Medium Error），
-  **读仍放行**；只告警一次，不自动停服——由 UI 弹窗 + 状态栏红字要求用户立即停止。
-  同签名检查要等 `_cloneDiskNumbers` 已知（自动/手动登录检查完成后），避免把刚出现的克隆盘误判。
-  **启动口径不变**：`PhysicalDiskHandle.Open` 已在 `Start` 内自动把联机源盘脱机，脱机失败直接拒绝启动。
-  **手工测试限制**：源盘被 `dwShareMode=0` 独占时，磁盘管理点“联机”会报“另一个程序正在使用此文件”；
-  这是独占守卫在工作，不能用它复现 W3。W3 针对 Windows/partmgr 自行翻转属性的路径。
-- **多盘同时加速（2026-10-13 落地；路线 A：多实例）**：主界面「启动加速」的选盘框可**多选**，选几块就同时加速几块。
-  口径（改动集中在 `Form1`，引擎只改一处必须改的）：
-  - **一块盘 = 一个 `TargetService` 实例**（`Form1.Session`）：所有盘（**包括第一块**）都走同一个 `CreateSession`，
-    各自持有一份 `DiskConfig.Clone()` 副本（第一块不再直接持有全局 `_config`）——**端口 = 配置端口 + 序号、
-    IQN = 配置 IQN + 后缀**（每块盘各用各的端点，互不干扰）。
-  - **每块盘各自一份 L2**：`DiskConfig.L2Disks` 按盘身份（`型号|序列号`）记录该盘的 L2 卷、上限与启用开关，
-    容器放在 `<卷根>\FlyDisk.Cache\<设备身份散列>\`；**没有条目或条目 `Enabled=false`** 的盘只跑 L1，写策略按模式（安全写透传 / 极速 RAM 写回）；
-    有条目但 `CacheVolume` 为空 / `MaxBytes <= 0` = **配置不完整**，启动会被拒绝（见 §2.3）。
-  - **全成或全不成**：依次启动，任何一块失败即停止后续；已起来的会话**全部停掉**（盘保持脱机、不自动联机），
-    失败原因**聚合成一次弹窗**。**不允许"部分成功"**——那等于静默回退，用户会以为整批都加速了。
-  - **克隆盘检查是会话级的**：每个会话登录后立刻检查"本次登录新出现的盘"（≥1 块且全部 online、非只读）；
-    自己登录的那块盘没出现 ⇒ `engine.start.cloneDiskNotAppeared`；出现但被判脱机/只读 ⇒ `cloneDiskOffline` / `cloneDiskReadOnly`。
-    出现但脱机时**先尝试一次自动联机**（源盘已脱机独占，克隆盘是唯一在线副本；失败不再重复），仍异常才报。
-    **克隆盘失败时必须先摘除 iSCSI 会话再停 target**；下一次 `Connect` 会先 `CleanupStale`，
-    若仍返回 `0xEFFF003F`（ISDSC_TARGET_ALREADY_LOGGED_IN）再清理并重试一次——新 `TargetService` 没有旧实例的会话句柄，
-    不这样做整套重试会必然撞这个错误。手动挂载模式下由登录事件触发同一次检查，问题写进主日志。
-  - **整套重试只针对克隆盘类失败**（`IscsiCloneCheckException`）：停止全部已起会话 → 等 1 秒 → **不重跑 L2 预检**
-    （用户已拍过板）→ 重跑整批一次；其余失败（含登录失败）一律直接终止。
-  - **检查器覆盖所有会话**：简要页顶部有「选择盘」下拉（只有一块盘时隐藏）；详细页依次列出**所有盘**的完整信息，
-    整段可复制。
-  - 与远程形态的关系不变：远程仍是**单会话**，且与本地加速互斥（本地有会话在跑时「远程」置灰）。
-    远程的 L2 暂沿用旧版单盘字段（`EnableSsdCache` / `SsdCachePath` / `SsdCacheMaxBytes`）作兼容兜底。
+- **启动硬拦**：非系统盘/非程序所在盘/非 pagefile 所在盘/非只读/有稳定身份（`型号|序列号`，无序列号拒绝）；块大小 4 KiB；L2 不能与被加速盘同盘。机械盘/可移动介质只警告。判据统一走 `PhysicalDiskHandle`。
+- **脱机前占用检查**：界面层在选盘与 L2 配置/容量校验后、任何盘脱机前，逐盘串行调用 Handle2 扫描；发现占用时红字提示，分支「继续启动/终止启动」。校验 L2 入口也先做一次；启动预检里触发的校验不重复。引擎不参与该判断。
+- **独占**：`IOCTL_DISK_SET_DISK_ATTRIBUTES`（persist=true）整盘脱机 + `dwShareMode=0` 独占。探针句柄用 `FILE_SHARE_READ|WRITE|DELETE`；独占只由 `dwShareMode=0` 保证。
+- **首次启动确认**：`WarningAccepted=false` 时在语言确定后、旧 L2 检查前显示 `WarningForm`；同意才写 true；不同意/关闭直接退出，不触碰磁盘。
+- **停止顺序（不可颠倒）**：**⓪′ 确认克隆卷写完（W8.0）** → 拒绝仍有发起程序 ESTABLISHED 连接的停止 → `_disk.IsIdle` 空闲预检（最多 2 秒）→ 停 target → 关 LUN 后端（fence）→ 判空闲（2 秒）→ 提交账本（干净/脏）→ 等待真正空闲后释放 → 关句柄（盘保持脱机）。自动挂载登出失败按 0s/0.5s/1s 重试 3 次；关机只试一次。2 秒只是干净/脏判据，不是等待终点；没等到先落脏账本，再内联等到真正空闲。**永不强放**：释放/关句柄必须完整执行。停止期间 `IsStopping=true`，禁止重入/改设置/校验/联机。
+- **停止安全门（W8.0，2026-12-07 已实现）**：登出 iSCSI 会话 = 从设备栈摘盘；Windows 对克隆盘的 NTFS 脏页只有主动刷才会落盘。摘盘前在 `TargetService.StopRunningCore` 执行 `VerifyCloneVolumesQuiet`：
+  ① 对克隆盘每个卷刷 `FlushFileBuffers`（`CloneVolumeFlush`；卷路径来自 `VolumeOccupancy.GetVolumePaths`）；
+  ② 刷后看 `CachedPhysicalDisk.WriteSectorsTotal` 在 **600 ms** 静默窗口是否增长，最多 3 轮。
+  拿不到卷句柄/刷写失败/超时（30 s）/窗口内仍在写 ⇒ **拒绝停止**（`StopFailureKind.VolumeBusy`，target/会话/盘全在，一个字节未动）；用户等写盘结束或走「强制停止」。
+  **强制停止一律落脏账本**（`StopCore(forceDirtyLedger:true)`），分支框加 ⚠️ 丢数据警告；**关机**只尽力刷（2 s 预算、不拒绝），刷不干净落脏账本；**启动失败清理** `Stop(verifyVolumes:false)` 不跑此门。纯判定在 `CloneVolumeStopGate.IsQuiet` / `DecideStoppedLedger`，有直接测试（W8.0 新增 18 项）。
+  **真机 6 条用例已于 2026-12-09 全部跑完**（记录见 `docs/W8.0_停止安全门_真机验收记录.md`）：安全属性全部通过——
+  写入中拒绝、强制停止落脏账本、关机走"尽力刷 2 秒"超时分支、下次启动拒绝盲信并靠逐块校验修回 16 279 块。
+  当日暴露并修复了一个"安全但不可恢复"的缺陷：容器被缩容截断后校验不可用、只能清空（见 §2.3 与 `TODO.md`）。
+- **脏账本不碰容器**：`CommitLedger(Dirty)` 只写 `index.bin`，不 Flush、不 Dispose 容器（可能仍有命令写容器）。
+- **停止失败 → 三分支**：检查占用/强制停止/确认；失败原因区分登出失败、另有发起程序连接、在途未结束、**VolumeBusy**。设备忙 `0xEFFF0040` 是 Windows 因占用拒绝移除设备，不是登出 API 坏；分支框先扫克隆盘占用（最多 3 个进程），完整清单落日志。扫描覆盖**裸卷** `\Device\HarddiskVolumeN` 与**裸盘** `\Device\HarddiskN\DRN`；不自动杀进程。W3 守卫**绝不探测克隆盘**（探测前跳过源盘/克隆盘，`Interlocked` 单飞），否则每 2 秒一份裸盘句柄会让停止一直设备忙。
+- **占用查询**：菜单入口，只列联机盘；进度可取消；结果只读可复制。实现 `Engine/HandleScan/`（Handle2，MIT）+ `Engine/VolumeOccupancy.cs`；只对 File 类型句柄查名字，跳过本进程。
+- **弹窗模板**：T1 告知/T2 失败/T3 确认/T4 分支/T5 崩溃。T4 无默认按钮，最右“什么都不做”，关闭/Esc 同义；正文结论→空行→明细→空行→“请…”；后果段 ⚠️ 打头。除崩溃兜底外禁止直接 `MessageBox.Show`。
+- **自动挂载**：MSiSCSI 服务在跑 → AddPortal → Login；只清理本程序会话/门户，不停系统服务。`IsInformationalSession=false`、`IsPersistent=false`。登录失败 = 启动失败，引导关闭「启用自动 iSCSI 登录」后重试手动挂载。
+- **源盘联机起步/克隆盘只读恢复**：源盘刚脱机后发 `IOCTL_DISK_UPDATE_PROPERTIES`，避免克隆盘被判冗余路径；克隆盘仍只读时 `TryOnline(isClone:true)` 先清只读位再联机；只对克隆盘做。
+- **运行期双写守卫（W3）**：每 2 秒复核源盘仍脱机 + 同签名在线盘（排除本会话克隆盘）；命中 `BlockWrites` 冻结写路径（SCSI Medium Error），读放行，只告警不自动停服。启动由 `PhysicalDiskHandle.Open` 自动脱机，失败拒绝启动。
+- **多盘同时加速**：一块盘 = 一个 `TargetService`；每块盘一份 `DiskConfig.Clone()`，端口 = 配置端口+序号、IQN 加后缀；每盘独立 L2。全成或全不成，失败聚合一次弹窗；副本检查按会话级，克隆盘失败先摘 iSCSI 会话再停 target；整套重试只针对 `IscsiCloneCheckException`。
+- **关机/注销**：走 `TryStopForShutdown()`——不做“有连接就拒绝”，卷刷写尽力而为，绝不外抛；只落诊断日志。
 
 ### 2.2 L1（内存缓存）
 
-- **非托管内存池**：`Marshal.AllocHGlobal` 直接向系统申请大块内存，绕过 GC；以 **64 MB Slab** 为目标单位、
-  槽位大小 = 本次会话的块大小。块与扇区的对应是"`SectorsPerBlock` × `BytesPerSector`"，由 `Models.BlockGeometry`
-  统一推导（见 docs/可变缓存块大小与扇区对齐_设计与决策.md）：有 L2 的盘用该盘 L2 条目里的扇区数，
-  无 L2 / 停用 / 未设置时用 `ceil(4096 / 扇区)`；块必须落在 `[4 KiB, 1 MiB]` 且整扇区对齐。
-  **非 2 幂块**（520 / 528 等）下 Slab 实际字节数 =「装得下的整数个块」（每个 Slab 浪费不足一个块），
-  槽偏移公式仍是 `(槽号 + 1) × 块大小`。
-- **索引**：一张 `ConcurrentDictionary<全局块号, 槽位 + 时间轮节点>`（键 = `LBA / SectorsPerBlock`）。块设备下没有文件，
-  故**没有**"文件表 / `CacheEntry` / `BitArray`"（那是阶段一文件系统形态的产物）。
-- **淘汰**：LRU——「时间桶 + 自排序队列」，在 `AcquireSlot` 里按需增量摘一批（O(K)，无需后台线程），另有 1 秒水位节拍主动摘最冷块。
-  **L1 查找 / 提升 / 拷贝 / 失效共用 `_wheelLock`**，不得依赖宽限期保护裸指针；槽位带所属 Slab 与槽号，归还为 O(1)。
-- **水位**：`EvictionThreshold`（默认 0.8，超线触发淘汰）必须小于 `StopCachingThreshold`（默认 0.9，超线只透传不缓存）。
-  两者由本次会话的 `CachePolicy` 提供：安全模式取 `config` 现值，极速模式固定 0.85 / 0.95（见 §2.7）。
-  **Slab 归还系统**是水位能真回落的唯一办法（空闲链按 Slab 分组，整块空闲即 `NativeMemory.Free`）。
-- **L1 硬上限（W2，2026-12-04 落地）**：`DiskConfig.L1MaxBytes` —— **0 = 自动**（物理内存 25%，最低 256 MiB）、
-  **-1 = 不设上限**（只按水位）、正数 = 用户指定。`CacheService.ResolveL1MaxBytes` 算出生效值；
-  `AcquireSlot` 在“已分配 + 新 Slab > 上限”时先按 LRU 腾槽位，腾不出就**拒绝扩池**（`AllocateSlabLocked` 再守一道），
-  绝不因为水位没到就继续吃内存。统计快照有 `L1MaxBytes`，检查器详细页显示“L1 硬上限”，设置页可填 GiB 或勾“按水位（不限）”。
-  **口径**：上限约束的是**已分配 Slab 字节**（含空闲槽位），不是已缓存数据；`TotalCacheSize` 是同一口径。
-- **没有**「手动清空 / 归还 Slab」的入口；若将来要做，按「界面按钮 + 引擎方法」实现，不要恢复死代码。
+- 非托管内存池：`Marshal.AllocHGlobal`，64 MB Slab 为目标，槽位=会话块大小。块几何由 `Models.BlockGeometry` 统一推导：有 L2 用该盘 L2 条目的 `SectorsPerBlock`，无 L2/停用/未设置用 `ceil(4096/扇区)`；块 4 KiB–1 MiB、整扇区对齐。非 2 幂块按“装得下的整数块”分 Slab，偏移 `(槽号+1)×块大小`。
+- 索引 `ConcurrentDictionary<全局块号, SlotRef>`（键=LBA/SectorsPerBlock）；没有文件表/CacheEntry/BitArray。
+- LRU：时间桶 + 自排序队列；`AcquireSlot` 按需摘一批，另有 1 秒水位节拍。查找/提升/拷贝/失效共用 `_wheelLock`；槽位带 Slab 与槽号，归还 O(1)。
+- 水位：`EvictionThreshold` < `StopCachingThreshold`；安全模式取 config，极速 0.85/0.95。Slab 整块空闲才 `NativeMemory.Free`。
+- **L1 硬上限（W2）**：`L1MaxBytes` 0=自动 25%（最低 256 MiB）、-1=按水位、正数=字节。`ResolveL1MaxBytes` 生效；超限先 LRU 腾槽，仍不够拒绝扩池。统计/检查器/设置页均暴露。
+- 没有手动清空/归还 Slab 入口；将来做按钮+引擎方法，不恢复死代码。
 
 ### 2.3 L2（SSD 缓存）
 
-- 在 SSD 上维护一个**按需、按 Slab（约 64 MB，装得下整数个块）整块增长**的容器（`cache.dat`）+ 一份账本（`index.bin`）：
-  **只有 L2 槽位索引，只在正常关服时落盘一次**，且每次开机轮换容器身份戳（运行期零写盘）。掉电 / 强杀 / 崩溃会让身份戳对不上。
-  容量**必须规整为整 Slab**；启动**不再一次性预分配整文件**（那是"大 L2 启动卡住"的根因），容器随写入按 Slab 扩展；
-  扩展时用 `SetFileValidData` 免掉文件系统零填充（该卷不支持 VDL 语义 / 特权不可用 ⇒ 本会话回退纯 `SetLength`；
-  扩展失败只关掉"扩容"能力、**不停用 L2**）。空闲栈按升序出槽，保证文件从头连续增长。
-- **准入**：单条 **M 环（FIFO-reinsertion）+ ghost**；只有"回源读到整块"一个入口——可用槽位在保留量之上（**激进期**）就一律落位，
-  不足之后（**保守期**）只收 ghost 命中的块；分界值 = `SsdConservativeThreshold`（安全模式默认 0.80，越界夹到 `[0.50, 0.99]`）。
-  **L1 命中对 L2 完全静默**（两者必须正交：L1 管近期性，L2 管跨重启的长期保留）。
-- **顺序流采样（2026-12-03）**：连续 ≥64 块视为顺序流，之后按 `CachePolicy.StreamSampleEvery` 采样
-  （安全 1/8、极速 1/16）；只挡**新块**准入，已在 L2 的块仍刷新。保守线 / ghost 倍率同样由 policy 提供
-  （安全 = `config` 现值；极速 = 0.95 / 2.0，见 §2.7）。
-- **账本是否可信**由一条设备级判据决定：打开时该盘**原本就脱机**（⇒ 上次运行之后没人能写它）。
-  盘原本联机、或上次未正常关服（身份戳不符）时**一律不采信**（唯一的"放行"是下面那条隐藏开关 + 用户明确选择）。
-  **L2 可信判据（2026-11-21 重构，取代"按设备类型"口径）**：`PhysicalDiskInfo` 仍分可移动设备（`BusType` 为 USB/1394/SD/MMC 或 RMB）、
-  热插拔盘（非上者且 `DeviceHotplug`）、内建盘，但**不再按类型决定"是否每次校验"**。正常关服时把**源盘 SMART 累计写入计数（0xF1）**
-  写进账本；下次启动预检：① 不兼容 / 损坏 ⇒ 清空 / 中止；② 状态不是 Clean（脏 / 失效）⇒ 校验 / 清空 / 中止，**不给绕过**；
-  ③ 盘启动时联机 ⇒ 不读计数，直接不可信；④ 脱机时读计数：**可读、已证明可靠、与基线相等 ⇒ 放行**（所有类型），变了 ⇒ 不可信；
-  ⑤ 读不到 / 未证明可靠 / 没基线 ⇒ **回退原判据**：内建盘放行，可移动 / 热插拔盘不可信。
-  不可信提示统一为「校验 / 清空 / 中止」；`AllowRiskBypass`（config.json 隐藏开关，默认 false）打开后额外给「无视风险启动」，
-  且首次启动要经过 `RiskBypassForm` 确认；它**不覆盖**脏 / 失效 / 旧格式 / 损坏 / 远程。
-  引擎侧只认 `BlockSourceInfo.AllowOnlineLedger`（默认 false，只有用户选了「无视风险启动」才由 UI 置真），
-  `SsdCacheService` 构造器判据为 `source.WasOnline && !source.AllowOnlineLedger`——**引擎不按设备类型自行放行**。
-  **活性证明**：会话开始 / 停服各读一次计数，观察到 0xF1 或 0xF2 动过才算"可靠"；有源盘 IO 但计数不动 ⇒ 该盘计数作废。
-  代价：SMART 读不到的桥 / 盘仍按旧口径（可移动设备每次校验）；设计全文见
-  [`docs/L2可信判据改造_SMART写入计数与账本v4.md`](docs/L2可信判据改造_SMART写入计数与账本v4.md)。
-- ★ **职责边界（2026-10-11 约定）：拦截一律在 UI（启动前预检），引擎只做加速。**
-  所有"要不要清掉 / 要不要校验 / 要不要缩放 L2 账本"的判定与询问集中在 `Form1.PrepareL2BeforeStart`
-  （在**脱机之前**问，用户中止时系统状态一点没动）；"清空"= **直接删账本文件**（`L2Manage.TryClear`，
-  用引擎与校验器共同持有的单实例锁做闸）。引擎因此**不再有任何"要用户先拍板"的返回值**——
-  `EngineResult` 只带一个 `EngineOutcome`（`Ok` / `Rejected`）加一条给用户看的消息，不再有 `L2Mismatch` /
-  `L2NeedsVerify` 这类"要 UI 再去拍板"的返回；`Start` 也没有 `allowL2Reset` 这类授权参数。
-- ★ **不静默回退**：引擎装载期只有两种结局——**确实没有账本**（容器与索引都不存在）⇒ 新建空缓存；
-  **其余任何不自洽**（文件不成对 / 不属于本盘 / 盘原本联机 / 身份戳不符）⇒ 抛 `L2LedgerUnusableException`
-  **终止启动**。**L2 初始化失败也不再静默降级为"仅 L1"**，而是报错并引导用户到设置里关闭 L2、
-  或去「L2 管理」清理。只读探测（`LedgerStampMismatch` / `TryPeekContainerSlotCount` / `DescribeAllL2Caches` 等）
-  仍留在引擎（二进制格式知识不外泄），但它们**只输出事实**；探测本身出意外时上抛，由 UI 报错中止。
-- **「L2 管理」**（`L2Manage.cs`；入口 = 设置基础栏的「L2 管理」按钮）：**一扇窗的配置表**，
-  列 = `要加速的盘 | L2 所在卷 | 上限 | 实占 | 每块扇区数 | 索引内存 | 启用 | 状态`；
-  L2 所在卷是行内下拉、上限是行内输入（GiB）、每块扇区数是行内输入（失焦/保存静默夹取到
-  `[ceil(4096/扇区), floor(1 MiB/扇区)]`），行内还有「索引内存」估算与底部合计。
-  **每次修改上限都会按 5% 规则强制重算块大小**（假设 L2 占满时索引内存 ≤ 物理内存的 5%，取满足条件的
-  最小 2 的幂扇区数）；手动改过也保留到下次改上限。**存在可识别容器后块大小锁定**（UI 只读，
-  与 `Enabled` 无关），「清空缓存内容」/删除条目后解锁。
-  「启用」是状态左侧的行内复选框：取消 = **本次只用 L1**，缓存文件与账本保留（带账本启动时走 `ConfirmL2LedgerUnused`，
-  确认后账本被标记失效、下次启用需校验）；状态列的「待校验」= 账本已经失效或不可判定（索引戳 / 容器戳不一致），
-  下次启用时需校验或重建；勾选切换**不会**把「待校验」洗成「正常」（启用/停用各有独立的状态文案）。
-  **已初始化的行**（在配置的卷上找到了可识别缓存）盘与卷改为**只读文字**、不能改；点「清空缓存内容」后
-  文件删干净、该行恢复为未初始化并重新可编辑。改盘 / 改卷只允许在未初始化行上做，且会把该行重置为「待配置」。
-  新建 = 末尾加**空行**
-  （卷与上限留空，不预填任何卷）；删除 = 移除条目**并删除缓存文件**（二次确认）；
-  「清空缓存内容」= 保留配置、只删内容、实占归 0；未识别行只读；未接上的盘也能编辑卷与上限。
-  **选了盘但卷为空 / 上限无效的行 = 配置不完整**：允许留空保存，但启动前统一拦截、拒绝启动
-  （`Form1.ValidateL2ConfigForStart`），绝不静默当成"这块盘不启用"。
-  关闭时「确定」保存、「取消」不生效。
-  目录统一为 `<卷根>\FlyDisk.Cache\<设备身份散列>\`，`SsdCacheService.DescribeAllL2Caches` 只扫
-  `FlyDisk.Cache` 下的**一级子目录**（旧布局不再扫描）。
-- **启动预热（W5，2026-12-04 真机验收）**：仅**极速模式**、默认开启（设置页独立开关；安全模式始终不预热）。
-  启动后延迟 **10 秒**，优先从 L2 索引取 **freq≥2** 的块；若一个都没有（第一遍刚写满 L2、还没有第二次命中），
-  退化为**全部已填充的 L2 块**（freq≥0），最多取前 **1M 块**（按 LBA），以约 **100 MB/s** 读回 L1；
-  **只读 L2，未命中不回源、绝不写 L2**，只走 `CacheService.TryPreheatBlock` → `InternalSetBlock`（L1）。
-  候选在 target 接受命令前收集；预热线程与 SCSI 读写共用 `CachedPhysicalDisk._ioLock`；停止加速/写冻结会取消并等待预热退出。
-  状态栏显示“预热 x%”，主日志记录开始/每 10%/完成/取消；配置项 `EnablePreheat`、`PreheatDelaySeconds`、`PreheatRateMBps`、
-  每盘 `DiskModeConfig.PreheatEnabled`。
-- **L2 元数据内存守卫（W4，2026-12-04 落地）**：启动前按 **58 B/槽 + 40 B/ghost 条**估算常驻内存，
-  超过物理内存 **10%** 即拒绝启动（UI 预检给出逐盘原因与“调大块大小 / 降低上限”建议；引擎构造函数在分配大数组前再守一道，
-  抛 `L2MemoryBudgetException`）。ghost 条目数先按 long 算再夹到 int 安全范围；极端配置不会走到 `new long[1<<30]`。
-  「L2 管理」的索引内存与 5% 自动块大小规则也把 ghost 开销算进去，与守卫口径一致。
-- **旧布局不再支持、不再迁移**：`<卷根>\FlyDisk.Cache\cache.dat|index.bin` 是历史布局；
-  `Program.Main` 在创建主窗口前扫描各固定卷，发现就弹窗询问是否删除——
-  **「否」= 退出程序**；删除失败只报错、不拦启动（旧文件已不再被任何代码读取）。
-- **每盘一份 L2 配置**：`DiskConfig.L2Disks`（`DiskIdentity` + `OwnerHash` + `Enabled` + `CacheVolume` + `MaxBytes`）。
-  条目存在且 `Enabled=true` = 该盘参与 L2；`Enabled=false` = 本次只用 L1（缓存文件与账本保留）；
-  `CacheVolume` 为空或 `MaxBytes <= 0` = **配置不完整**（启用时启动会被拒绝；停用的条目不拦启动）。
-  旧版单盘字段（`EnableSsdCache` / `SsdCachePath` / `SsdCacheMaxBytes`）**仅用于远程兜底**；
-  本地形态不再读取它们（升级不再自动继承旧配置）。
-- **启动前预检的顺序**：**先做配置完整性检查**（选中盘若有"有盘但卷为空 / 上限无效"的条目 ⇒
-  `Form1.ValidateL2ConfigForStart` 整批拒绝启动）→ **按缓存卷汇总的容量合计检查**
-  （`Form1.ValidateL2SpaceForStart`：同一卷上所有选中盘的 L2 上限合计放不下 ⇒ 整批拒绝启动）→ ① 容器属于本盘吗
-  → ② 账本可信吗（盘原本联机 / 上次未正常关服；**远程不支持逐块校验**，
-  只能清空）→ ③ 容量超限阻止启动 / 容量变化（缩 / 扩分别说明）。**校验没跑干净 ⇒ 中止启动、不做任何补救动作**。
-  另外**本次不用 L2**（没有条目、或条目 `Enabled=false`）**却还留着这块盘的账本**时，仍先问一次（`ConfirmL2LedgerUnused`）：
-  它只把身份戳改掉让账本失效（缓存文件保留），比清空保守——防的是用户误操作；用户拒绝则中止启动。
-  **只对当前仍可信（索引戳 == 容器戳）的账本提示**；已经失效 / 不可判定的账本直接跳过，不再弹窗。
-- **容量 / ghost 参数与本次配置不一致不再清空，改为缩放保留**：缩容**按位置截断**（保留低槽位那批块，与热度无关；
-  按热度保留需要 compaction，会在启动时重新制造卡顿），扩容保留全部；**启动前由 UI 弹窗确认**（缩 / 扩分别说明），
-  引擎只按"已确认"执行（确认在 UI 层，引擎不再拦）。
-  容量**超过缓存盘可用空间时不再静默夹取，而是阻止启动**并提示该卷最多能放多少
-  （`MIN_KEEP_FREE_BYTES = 1 GiB` 仍参与"最多能放多少"的计算；判据把 L2 已占用空间加回预算，否则同一份空间被扣两次）。
-  **多盘共用同一个缓存卷时（同一卷上 ≥ 2 块选中盘）按"这些盘的合计上限"校验**：预算 = 卷可用空间 + 这些盘现有容器占用 − 1 GiB，
-  合计放不下就整批拒绝启动（逐盘检查看不到彼此，不能只靠它；单盘仍走逐盘检查，行为与文案不变）。运行期每次扩 Slab 前也检查剩余空间，
-  不足"本次增量 + 1 GiB"就只停扩容、不停 L2（防外部写入 / 另一个实例把卷占满）。
-- **L2 校验 / 修复**（`L2Verify.cs`，整个功能单文件）：**绝不构造 `SsdCacheService`**（其构造器会轮换身份戳 ⇒ 账本当场作废）；
-  槽位数以盘上记录为准；源盘只读句柄 + 保持脱机；修复只回写 L2 容器。入口先扫出所有 L2 目录、按容器头的归属散列
-  把候选收窄到匹配的那块盘（多盘/多容器都适用；0 匹配则拒绝），再把该盘目录交给校验器。容器长度校验已放宽为
-  "覆盖账本最大占用槽"。打开校验窗口前由 UI 先做一次占用检查（校验同样会脱机，见 §2.1）。
-- **L2 运行期读写 IO 故障**：停用 L2、读取回源、写入失败作废受影响映射，未登记的新槽退回空闲栈；本次停止跳过账本提交，
-  下一次启动要求校验或重建。源盘写请求失败可能已部分完成，必须作废整个请求涉及的 L1/L2 范围。
+- 按需按 Slab 增长的 `cache.dat` + 账本 `index.bin`；索引只在正常停止落盘，每次开机轮换容器身份戳（运行期零写盘）；崩溃/强杀 = 身份戳不符。容量规整到整 Slab；不一次性预分配；扩展优先 `SetFileValidData`，失败只停扩容不停 L2；空闲栈升序出槽。
+- 准入：M 环（FIFO-reinsertion）+ ghost；只有“回源读到整块”入口。激进期有空槽就落，保守期只收 ghost 命中；保守线 `SsdConservativeThreshold`（安全 0.80，夹到 [0.50,0.99]）。L1 命中对 L2 静默。
+- 顺序流采样：连续 ≥64 块视为顺序流，之后安全 1/8、极速 1/16 采样；只挡新块，已在 L2 的仍刷新。极速保守线 0.95、ghost 2.0。
+- **账本可信判据**：打开时原本脱机才可采信。联机/上次未正常关服/身份戳不符 ⇒ 不可信；正常停止写源盘 SMART 0xF1 基线。预检依次：损坏/旧格式 ⇒ 清空或中止；非 Clean ⇒ 校验/清空/中止（不可绕过）；盘原本联机 ⇒ 不可信；脱机可读计数且可靠、与基线相等 ⇒ 放行；读不到/未证明可靠/无基线 ⇒ 内建盘放行，可移动/热插拔不可信。隐藏 `AllowRiskBypass` 额外给“无视风险启动”，需 `RiskBypassForm`，不覆盖脏/失效/旧格式/损坏/远程。引擎只认 `BlockSourceInfo.AllowOnlineLedger`，不按设备类型自行放行。
+- **职责边界**：要不要清/校验/缩放由 UI 在脱机前问（`Form1.PrepareL2BeforeStart`）；“清空”= `L2Manage.TryClear`（用引擎/校验器共同单实例锁做闸）。引擎不自作主张，不静默降级；L2 初始化不自洽抛 `L2LedgerUnusableException` 终止启动。只读探测只输出事实。
+- **L2 管理**：单窗口配置表，列=盘|卷|上限|实占|每块扇区|索引内存|启用|状态；卷/上限/扇区行内编辑；改上限按 5% 规则重算块大小；有可识别容器后块大小锁定；启用=本次参与，停用=只 L1 且保留文件；清空=删内容留配置；删除条目=删文件。配置不完整启动前统一拒绝。目录 `<卷根>\FlyDisk.Cache\<身份散列>\`，只扫一级子目录。
+- **预热（W5）**：仅极速、默认开；延迟 10 秒，优先 L2 freq≥2，无则全部 L2 块（最多前 1M 块），约 100 MB/s 只读 L2、只填 L1；未命中不回源/不写 L2；与读写共用 `_ioLock`；停止/冻结取消并等待。状态栏/日志显示进度；配置 `EnablePreheat`、`PreheatDelaySeconds`、`PreheatRateMBps`、每盘 `PreheatEnabled`。
+- **L2 元数据内存守卫（W4）**：58 B/槽 + 40 B/ghost；超物理内存 10% 拒绝启动；UI 预检与构造函数双守；ghost 数先 long 再夹 int；L2 管理的索引估算与 5% 规则口径一致。
+- 旧布局 `<卷根>\FlyDisk.Cache\cache.dat|index.bin` 不再支持：启动扫描并询问删除；“否”=退出。
+- 每盘 `L2Disks` 条目：`DiskIdentity/OwnerHash/Enabled/CacheVolume/MaxBytes`；旧 `EnableSsdCache`/`SsdCachePath`/`SsdCacheMaxBytes` 仅保留兼容（已无读者）。
+- 启动预检顺序：配置完整性 → 同卷容量合计 → 容器归属 → 账本可信 → 容量超限/变化。本次不用 L2 但留着可信账本时，`ConfirmL2LedgerUnused` 只改身份戳让账本失效（保留文件），拒绝则中止。账本缩放按位置截断/保留并弹窗确认。容量不足阻止启动（保留 1 GiB 空闲）；多盘同卷按合计上限校验；运行期扩 Slab 前也查剩余空间。
+- **校验/修复（`L2Verify.cs`）**：绝不构造 `SsdCacheService`（构造会轮换身份戳）；槽位数以盘上记录为准；源盘只读+保持脱机；只回写 L2 容器；按容器头归属散列收窄候选；打开前 UI 先做占用检查。
+  **容器被截断后仍可校验**（2026-12-09）：索引记的槽数 > 容器槽数 = "容器被截断过"的签名，此时越界槽条目按"越界"丢弃、只校验容器范围内的块（与主装载 `TryLoadIndex` 的缩容口径一致）；反方向（索引 ≤ 容器）出现越界槽号仍按损坏拒绝。以前两侧都直接拒绝，于是"一次异常关机 + 容器曾缩容"只能清空整层缓存。
+- **L2 运行期 IO 故障**：停用 L2、读回源、写失败作废受影响映射、未登记新槽退回空闲；本次停止跳过账本提交，下次要求校验/重建；源写失败可能已部分完成，作废整个请求涉及的 L1/L2 范围。
 
 ### 2.4 写路径
 
-- 写直透物理盘（`FILE_FLAG_WRITE_THROUGH`，不经过系统写缓存）；写后**按块处置**被覆盖的块：整块被完整覆盖的块
-  `UpdateBlock` 就地刷新已有副本（只刷已有副本、不占新槽，W1），残缺的首尾块才 `InvalidateRange` 作废。
-- **部分写合并（W7，2026-12-07 落地）**：写穿模式遇到非整块覆盖时，若该块已在 L1/L2，先在源写**之前**
-  用 `CacheService.TryPeekBlock` 取出旧整块、按本次覆盖范围打补丁；源写成功后再 `UpdateBlock` 刷新。
-  块不在缓存里时**不新建**（保持“只刷已有副本”），仍按整块作废。这样 512 B / 非对齐写不再把整块踢出缓存，
-  命中率不降；写回模式由 `WriteBackLocked` 的读-改-写天然覆盖。
-- **极速模式 RAM 写回（W6-2，2026-12-04 落地）**：`CachePolicy.Write == Deferred` 时由 `CachedPhysicalDisk`
-  创建 `WriteBackBuffer`（`SortedDictionary<块号, 整块 byte[]>`）：写请求只拼块、**不立即写源**，命令立即返回；
-  读路径**先查写回缓冲**，命中即返回，绝不回源。部分写先读旧块（L1 有就用 L1，否则回源一次）再打补丁，
-  整块覆盖直接拷。脏上限 = `min(物理内存 / 8, 2 GiB)`（下限 max(64 块, 64 MiB)），超限时写路径同步刷一批形成背压。
-  后台线程每 `DeferredWindowMs`（默认 2000 ms）按 LBA 升序、连续块合并 ≤4 MiB 落盘；
-  `SYNCHRONIZE CACHE` / FUA 走 `Flush` / `FlushRange` **同步**落盘（参数是 SCSI 逻辑块，内部换算成缓存块）。
-  落盘成功后 `UpdateBlock` 刷新缓存里已有副本，失败则 `InvalidateRange` 作废；盘尾残块只写 `Size` 以内的字节。
-  `StopCore` 在 `Close()` 之后、判空闲/落账本之前调用 `DrainWrites()`：停后台线程并把剩余脏块刷干净，
-  失败保留重试，**绝不带脏块退出**。WCE 仅在 `Deferred` 时上报 1。**双写守卫冻结后**：`Flush` 拒绝写源、
-  `DrainWrites` 放弃脏块（宁丢数据也不向可能双写的源盘写），并把本次账本按**脏**提交。
-  **未开掉电保护时**掉电会丢窗口内尚未落盘的写；drain 遇到源盘永久写失败会一直重试（用户可结束进程）。
-- **掉电保护 / 写回日志（W6-3，2026-12-04 落地）**：模式管理的「掉电保护」（`CachePolicy.JournalEnabled`，仅极速 +
-  该盘有 L2 卷）打开时，日志放在 `<L2 缓存目录>\wb.journal`。每个写请求先把合并后的整块数据追加到日志并
-  `Flush(true)`，成功后才进 RAM 缓冲并确认；日志 = 32 B 文件头 + 若干 `[24 B 记录头 + 整块数据 + CRC32]`，
-  崩溃只会留下半条尾巴。启动时在 target 服务前重放有效记录到源盘、作废对应 L1/L2 副本，并把本次账本
-  **强制按脏提交**（下次启动要求校验）；半条 / CRC 不符的记录丢弃并截掉。源盘全部落盘后日志截回文件头；
-  `L2 管理` 的「清空」一并删除 `wb.journal`（会丢掉未落盘的写）。日志写失败后停止接收新写（不再确认无日志保护的写）。
-  **组提交未做**：SCSI target 单线程串行，组提交只会变成额外延迟；当前每条记录一次 `Flush(true)`。
+- 安全模式写直透物理盘（`FILE_FLAG_WRITE_THROUGH`）；写后按块处置：整块覆盖 `UpdateBlock`（只刷已有副本，W1），残缺首尾块作废。
+- **W7 部分写合并（2026-12-07）**：写穿模式非整块覆盖时，块已在 L1/L2 则源写前 `CacheService.TryPeekBlock` 取旧整块打补丁，源写成功后 `UpdateBlock`；未命中不新建、仍作废。512 B/非对齐写不再踢掉整块；写回模式由 `WriteBackLocked` 天然覆盖。
+- **W6-2 RAM 写回**：`Write=Deferred` 建 `WriteBackBuffer`（块号→整块）；写只拼块立即返回；读先查缓冲；部分写读旧块打补丁。脏上限 `min(物理内存/8,2 GiB)`（下限 max(64 块,64 MiB)），超限同步刷一批背压。后台每 `DeferredWindowMs`（默认 2000 ms）按 LBA 合并 ≤4 MiB 落盘；FLUSH/FUA 同步；落盘后刷新缓存副本，失败作废；盘尾只写 Size 内字节。
+  **W8.1 增量**：后台落盘的**源写已移出 `_ioLock`**（锁内取批 → 锁外写源盘 → 锁内提交）。之前整批 4 MiB 都在锁里写（机械盘 ~30 ms），期间所有读连查缓存都进不来：真机实测 4K 随机 QD32 掉到 91 IOPS、排队 10–38 ms。提交时用 `WriteBackBuffer.TryRemove(block, expected)` 判定"这块还是不是我写下去的那一份"，被新写替换过的不刷新缓存。`StopCore` 在 Close 后、判空闲/账本前 `DrainWrites`，失败保留重试，绝不带脏块退出。WCE 只在 Deferred 上报 1。双写守卫冻结后 `Flush` 拒绝写源、`Drain` 放弃脏块并落脏账本。
+- **W6-3 写回日志**：极速+有 L2 卷+用户勾选；`<L2目录>\wb.journal`，32 B 头 + 记录头(24 B)+整块数据+CRC32；写前 `Flush(true)` 成功才确认；启动 target 前重放，作废对应 L1/L2，强制脏账本；半条/CRC 不符截掉；源盘落盘后截回文件头；L2 清空一并删除；写日志失败停止接收新写。**组提交未做**（单线程串行无收益；待并行 target 后评估）。
+  **性能口径（2026-12-07 修复）**：日志文件**绝不能用 `FileOptions.WriteThrough` 打开**——它按单次 `Write` 生效，逐块写 = 每 4 KiB 一次同步设备写，1 MiB 记录要 250 ms（4 MB/s 封顶，真机 CDM SEQ 写 3.3 MB/s 的根因）。现为“多次 Write + 一条记录一次 `Flush(true)`”，确认仍在 fsync 之后，耐久性不变；实测 1 MiB 记录 5.5 ms（190 MB/s）。见 `docs/W6-3_写回日志性能修复_记录.md`。
 
-### 2.5 远程形态（实验性）
+### 2.5 远程形态（**已下线**，2026-12-08）
 
-- `RemotePeer` 是**对称的对端**（配对后两端共用同一类型），一条 TCP、两个阶段（配对 → 服务）、单 in-flight、
-  心跳 5s/30s、块读写**沉默等待** + 重连后重发在途请求。协议常量与帧收发原语在 `RemoteProtocol.cs`
-  （帧 magic `RCDH/RCDQ/RCDS/RCDP`，`Version=1`；**只有握手有超时** `HandshakeTimeoutMs=10s`，传输阶段刻意没有任何请求超时）。
-- **重连的主动权永远在拨号方**（监听方只能守着端口等对方连回来）。重连比较必须保存并使用**重连前**的设备描述，
-  不能用已被 `BeginService` 覆盖的字段。
-- 监听/接受循环**必须循环且只在监听器真被关时才退出**（其余异常＝垃圾连接，记日志 `continue`，**不能**因一次垃圾连接杀掉 Accept 循环）。
-  会话帧先检查长度再分配；超限写帧断开连接，避免未消耗的负载破坏后续帧解析。
-- 远程大读写按协议上限 **1 MiB 分段**。入口（`RemoteForm`）**必须弹"不保证可用 / 不保证数据安全"的警告**（`OKCancel`，默认取消）。
+- 原「远程加速」已整体移除（提交 `31013e2`、`4d7d1ba`）：删除 `RemotePeer`/`RemoteProtocol`/`RemoteForm`、
+  远程菜单与 `0.0.0.0:10808` 监听、设置页「远程」分组、`DiskConfig.RemoteListenPort`/`RemotePeerAddress`
+  与 31 个本地化键；`Session.IsRemote` 特例一并消失，**主线只剩本地盘一种形态**。
+- 源码归档在仓库外 `D:\机械增压\归档\远程功能_20261208\`；理由与范围见 `docs/远程功能下线_施工计划.md`。
+- **将来若要做远程缓存，用标准 iSCSI initiator 作块源（对接任意 target），不要自建私有协议。**
 
 ### 2.6 诊断与日志
 
-- `LogService`（`debug-security.log`，8MB 滚动）是**只落盘**的诊断账本，**没有**进程内展示型日志通道。
-- 高频成功痕迹默认不落盘（前缀表 `LogService.TracePrefixes`），失败 / 异常 / 探针行始终落盘；
-  需要完整逐笔账本时把 `config.json` 的 `TraceFileLogging` 设为 `true` 并重启（启动时界面日志会报当前模式）。
+- `LogService`（`debug-security.log`，8 MB 滚动）只落盘，无进程内展示通道。高频成功痕迹默认不落盘（`TracePrefixes`），失败/异常/探针始终落盘；`config.json` 的 `TraceFileLogging` 打开完整逐笔。
 
-### 2.7 双模式（P0 读侧与模式 UI 已落地，2026-12-03）
+### 2.7 双模式
 
-- **每块盘的持久化配置**：`DiskConfig.DiskModes`（`Models/DiskModeConfig.cs`）——
-  `DiskIdentity`（`型号|序列号`，与 L2 同口径）+ `Mode`（`safe` / `speed`）+ `JournalEnabled` + `DeferredWindowMs`。
-  **没有条目 = 安全模式**，程序不会为未配置的盘自动写条目；远程形态固定安全。
-- **解析点**：会话创建时 `Form1.BuildSessionConfig` 按身份查条目，生成 `DiskConfig.RuntimePolicy`（`CachePolicy`，不落盘）。
-  `TargetService` 在会话起点把策略传给 `CacheService` / `SsdCacheService` / `CachedPhysicalDisk`；
-  远程或直接构造 `TargetService`（例如重新联机）没有 `RuntimePolicy` 时回落安全模式。
-- **已生效的读侧（P0-PR2）**：
-  - L1 水位：安全模式取 `config` 现值，极速模式 `EvictionThreshold=0.85` / `StopCachingThreshold=0.95`；
-    `CacheService` 的水位节拍、按需淘汰、`CanCache` 与统计快照都读 policy。
-  - L2 保守线 / ghost：安全模式取 `config` 现值，极速模式 `0.95` / `2.0`；`SsdCacheService` 构造器只认 policy。
-  - **顺序流采样**：连续 ≥64 块视为顺序流，之后安全模式每 8 块收 1 块、极速模式每 16 块收 1 块；
-    只挡**新块**准入，已在 L2 的块仍刷新数据（防止源盘新值被旧副本盖住）。状态属于 target 工作线程，命令串行执行。
-  - **read-around**：仅极速模式；本次请求连续未命中 ≥32 块且已到请求末尾时，再多读 32 块，
-    **只填 L1**（`CacheService.SetBlockL1Only`），绝不写 L2；预读失败只落诊断日志，不影响本次读。
-- **模式 UI（2026-12-03 落地）**：菜单栏「模式」一级入口，点击直接打开模式管理；菜单栏另有「L2 管理」一级入口（在「校验 L2」左边）；设置页 L2 组里也有「模式管理」按钮。
-  窗口只写**极速**条目，安全 / 未配置不写；未接上的旧条目保留；写回窗口（W6-2）与掉电保护（W6-3）均已生效。
-  主界面状态栏显示「安全 N · 极速 M」，检查器详细页列出模式、读/写策略与掉电保护；L2 管理窗口改为可调大小，
-  底部有“选中行详情”，状态列随窗口宽度扩展，列太窄时可看全并复制。
-  **运行中「模式」菜单置灰**，改动下次启动生效（D4 的“立即重启全部会话”留到后续独立 PR）。
-- **仍未生效 / 未做**：RAM 写回（W6-2）与掉电保护日志（W6-3）均已生效（仅极速）；
-  运行中切换模式的重启流程；设置页 L1/L2 调参仍未只读，极速模式会在 policy 层覆盖它们。
-- **阈值口径**：安全模式原样取 `config` 里的现有阈值，保证"安全模式 = 现状"；极速模式用设计 §3.2 的固定值。
-  `Mode` 非法回落 `safe`；`DeferredWindowMs` 夹到 `[500, 10000]`；`JournalEnabled` 只在"极速 + 本次启用 L2 + 用户勾选"时有效。
-- `SchemaVersion` **不升**（加法字段）。旧 exe 会忽略 `DiskModes`，但它保存配置时会丢掉这个字段。
-- **设置页仍可编辑** L2 保守线 / ghost / L1 水位：安全模式仍读取这些全局值；极速模式会被 policy 覆盖。
-  设置页只读化与运行中切换模式的自动重启一起留到后续 PR。
-- 设计见 [`docs/双模式设计_安全与极速.md`](docs/双模式设计_安全与极速.md)。
+- 每盘 `DiskModes`：`DiskIdentity + Mode(safe/speed) + JournalEnabled + DeferredWindowMs`；无条目=安全。
+- 解析：`Form1.BuildSessionConfig` 按身份生成 `RuntimePolicy`，`TargetService` 传给 Cache/L2/Disk；无 policy 回落安全。
+- 读侧已生效：L1 水位、L2 保守线/ghost、顺序流采样、极速 read-around（只填 L1）。
+- 模式 UI：菜单“模式”和“L2 管理”；只写极速条目，未接旧条目保留；运行中菜单置灰，下次启动生效。状态栏“安全 N · 极速 M”；检查器列模式/读写策略/日志。
+- **未做**：运行中切换立即重启会话；设置页 L1/L2 调参只读化（极速由 policy 覆盖）。阈值：安全取 config；极速固定；`DeferredWindowMs` 夹 [500,10000]；`JournalEnabled` 只在极速+本次 L2+勾选时有效。`SchemaVersion` 不升（加法字段）。
+- 设计见 `docs/双模式设计_安全与极速.md`。
 
-***
+### 2.8 并行 target（W8.1，进行中）
 
-## 三、目录结构
+- **开关**：`config.json` 的隐藏项 `ParallelTarget`（默认 false，界面不提供，会话启动时读一次）。false ⇒ 命令队列由库的 `SCSITarget` 管，与 W7 及以前逐行一致；true ⇒ 走 `ScsiParallelTarget`。
+- **P0（已落地）**：外壳与库的队列**同构**（单 worker、严格 FIFO），读写行为不变，只多记"排队等了多久 / 执行花了多久"；停止时在 `debug-security.log` 落一行 `[W8.1 perf]`（含回源次数/字节/均耗时）。用 `w81_bench.ps1` 做 QD 扫描、与 diskspd 端到端时延对照，回答"154 µs 里有多少是我们的层"。
+- **已知的坑**：`ISCSITarget.WriteCacheEnabled` 的 setter 只认内部的 `VirtualSCSITarget`（`as` 转换失败即静默空操作）。包了外壳以后必须**直接设内层**，否则极速模式做 RAM 写回却告诉 Windows `WCE=0`，FLUSH 不再被当回事（丢数据级别）。有回归测试。
+- **P1a（已落地）**：读路径拆成**相 1 查询（持 `_ioLock`）/ 相 2 回源（不持锁）/ 相 3 回填（持锁 + 写代次比对）**；`ScsiParallelTarget` 按命令类型分流——READ 走 K 个读 worker（`ParallelWorkers`，默认 4），**其余一切（写 / SYNCHRONIZE CACHE / INQUIRY）仍走单线程 FIFO**，写序与 FLUSH 屏障不变。
+  - **read-after-write**：读入队时记下"此前已入队几条非读命令"，执行前等它们全部完成（`WaitForWritesBefore`），否则读会越过前一条写拿到旧值。
+  - **写等读**：写在动源盘前等重叠的在途读注销（`InFlightIoTable`）；**注销路径绝不取 `_ioLock`**（否则死锁）。超时 30 s ⇒ 该写按 IOException 失败。
+  - **写代次**：每次源盘写完成后递增；读回填前比对，不一致就放弃回填（宁可少一次命中，不留陈旧副本）。跨 LBA 的并发写也会让别的读放弃回填——刻意保守。
+  - **队列**：用自己的 `CommandQueue`，**每条命令 `Pulse` 一次**。库里的 `BlockingQueue` 只在"空→非空"Pulse 一次，一次压进 4 条只唤醒 1 个 worker（回归测试逮到过：4×120 ms 的读跑了 514 ms）；而用 `PulseAll` 又是惊群——真机实测排队 106 µs vs 执行 23 µs，改成单次 Pulse 后排队降到 13 µs、执行降到 12.9 µs（+25% 吞吐）。
+- **P1b-1 快路（已落地）**：纯 L1 命中**一次 `_ioLock` 都不取**（`TryServeFromL1`：`TryPeekL1` 内部只有 `_wheelLock`，拷贝期间槽位不会被淘汰）。前提是**写回缓冲为空**——极速模式下写回只进缓冲、不更新 L1，缓冲非空时 L1 可能是旧值，必须退回三相慢路。`WriteBackBuffer.Count` 是 `Interlocked` 维护的，无锁读安全。真机：99.95% 的读命中，这条路径是 QD 吞吐的主路。
+- **P1b-2（未做）**：源盘 `FILE_FLAG_OVERLAPPED` + N 条通道，把 `IBlockSource.MaxConcurrentIo` 提到 8。**当前它恒为 1**。真机数据说明它优先级低：整场 982 万条命令只回源 4 563 次（0.05%），源盘 QD 不是瓶颈。
+- **P2（试过，已回退）**：把纯 L1 命中的小读直接放在接收线程上执行并回调，省掉"入队 + 唤醒 worker"两跳。
+  **实测是负优化，已 `git revert`（ebdf8ce）**：4K 随机 QD1 从 **10,046 IOPS 掉到 235 IOPS**、QD32 从 30.9k 掉到 11.4k；日志里没有任何"内联执行失败"，说明这条路确实在执行，慢在别处。
+  最可能的原因：内联回调发生在 `QueueCommand` **返回之前**，而收包侧是在 `QueueCommand` **之后**才把这条命令记成"运行中"的（`RunningSCSICommands` 等账目），两边时序对不上，响应被扣到下一个 PDU 才放行——表现就是每条命令多等一个往返。
+  **要做这条，必须先让回包侧在 `QueueCommand` 之前完成记账**（改 fork 的 `ProcessPDU` 顺序），而不是在外壳里抢跑。
+- **fork 增量（W8.1）**：实测每命令约 35 µs 里有 23 µs 落在我们代码之外（4K vs 64K 对照：固定成本 a≈35 µs、带宽 b≈2.1 ns/B）。为此在 fork 里加了两处**只加不删**的增量：
+  1. `ISCSIServer.MinimumLogSeverity` / `VirtualSCSITarget.MinimumLogSeverity`：**先判级别再 `String.Format`**（上游是先格式化后丢弃，每条 PDU 2–3 次、每次 1–3 µs）；
+  2. `ISCSIServer.ReceivedPduCount/AverageReceiveMicroseconds` 与 `SentPduCount/AverageSendMicroseconds`：接收解析与「组包+Send」的计时，随 `[W8.1 perf]` 行输出。
+  3. **发送攒批（按字节封顶）**：`ProcessSendQueue` 从队列里攒响应、用 `Socket.Send(IList<ArraySegment<byte>>)` 一次发出；队列空就立即发（QD1 延迟不受影响）。**上限是 16 条 或 64 KiB，谁先到就发**——真机 A/B：一次发 1 MiB 会拖慢大块传输（1 MiB 顺序 QD1 从 331 掉到 119 MB/s），而 4K 响应攒满 16 条恰好就是 64 KiB。收发缓冲各 1 MiB。当前：**1 MiB 顺序 QD1 327 MB/s、4K 随机 QD32 30.9k IOPS、4K 随机 QD1 10.0k IOPS**。
+  上游版权头未改；改动处统一带 `// FlyDisk 增量` 注释。
+- **接收线程的分段实测（2026-12-08）**：`接收 21.3 µs（解析 0.8 / 校验 1.1 / 分发 1.4 / 入队 19.6）`。
+  **结论：瓶颈不是 PDU 解析，而是我们自己 `QueueCommand` 里的入队**——旧实现 `lock` + `Monitor.Pulse`，4 个读 worker 同时抢，形成锁车队。
+  已改成 `ConcurrentQueue`（无锁入队）+ `SemaphoreSlim`（每次入队放一个名额，语义与"每条命令 pulse 一次"一致，不惊群也不丢唤醒）。
+  教训：改之前先分段量，别照直觉去优化 `DequeuePDU` 的分配——那一段只占 0.8 µs。
+- **改无锁队列后的实测（2026-12-08）**：`接收 3.2 µs（解析 0.6 / 校验 1.0 / 分发 1.1 / 入队 1.8）`，**入队 19.6 → 1.8 µs（-91%），接收整段 21.3 → 3.2 µs（-85%）**；
+  端到端随之抬升：**4K 随机 QD32 27→55k IOPS、QD64 35–52k→61k IOPS（238 MB/s）**。
+- **发送路径分段实测（2026-12-08）**：`发送 18.7 µs（取响应 49.2 / 空判 0.1 / 组包 3.4 / 送 18.7）`。
+  **结论：发送线程不是我们在算，是在等**——取响应 49.2 µs 是队列空时的等待（一半时间闲着），组包只占 3.4 µs；
+  剩下 18.7 µs 的 `Socket.Send` 含**接收端反压**。佐证：同一通路 64K 大块能跑 366 MB/s，4K 只有 254 MB/s ——
+  若是我方代码慢，两者应同速；真实瓶颈是"每秒能完成多少条 IO"（65k IOPS ≈ 15.3 µs/条），
+  已进入 Windows iSCSI 发起端的每 IO 成本量级。
+- **当前结论**：单会话通路已接近平台天花板（4K 65k IOPS / 254 MB/s，64K 366 MB/s，1 MiB 顺序 QD1 513 MB/s）。
+  再往上只剩**多会话/多连接**这类结构性改动。QD1 仍是纯延迟问题（端到端 ~95–100 µs，我们进程内只占 ~26 µs）。
+- 计划与决策见 `docs/W8.1_并行target_POC_施工计划.md`；**改这些之前先读它**。
 
-```
-d:\projects\FlyDisk\
-├── AGENTS.md                      # 本文件
-├── README.md                      # 面向用户的项目说明（docs/README_en.md 为英文版）
-├── TODO.md                        # ★ 唯一待办入口：现状 / 待施工（功能、远程、其他）
-├── THIRD-PARTY-NOTICES.md         # 第三方组件与许可证清单
-├── repro_bigread.py               # 性能实验：大文件随机读（默认只测被测盘；--compare <路径> 才与真盘并排对照；
-│                                  #   --direct 用 FILE_FLAG_NO_BUFFERING 绕过 Windows 文件缓存）
-├── smoke_stress.py                # ★ 冒烟压测（跨进程黑盒）：对已加速的盘符打压力并逐块校验，
-│                                  #   最后要求人工停止加速后未加速回读一遍；报告与操作记录写 docs/测试报告/
-├── 原理演示.html                   # 原理演示页
+---
+
+## 三、目录结构（实际）
+
+```text
+D:\机械增压\FlyDisk\
+├── AGENTS.md / TODO.md / README.md / THIRD-PARTY-NOTICES.md / LICENSE
+├── 原理演示.html
+├── repro_bigread.py / smoke_stress.py / smoke_dual.py / smart_probe.cs / volume_lock_probe.py / w81_bench.ps1
+├── flydisk_survey.json
 ├── docs/
-│   ├── README_en.md               # README 英文版
-│   ├── 测试报告/                   # smoke_stress.py 每次运行留下的报告与操作记录（ops-*.bin），随 PR 提交
-│   ├── res/                       # README 用到的截图
-│   ├── PR13整改施工计划.md                  # ★ 多盘同时加速 / 全成或全不成 / 无身份拒绝的实施计划（D1–D19）
-│   ├── PR13阶段2-4施工计划.md               # ★ 会话平等化 / 每盘独立 L2 / 新 L2 管理与设置两栏
-│   ├── 启动前占用检查_设计与施工计划.md      # ★ 启动 / 校验 L2 脱机前的 Handle2 占用检查（2026-11-21）
-│   ├── 未启用-开机自动化/                   # ★ 已停用的「开机自启 + 开机保持脱机」（不参与编译；见其中 README）
-│   └── iSCSI克隆盘被判冗余路径_排障记录.md   # ★ 已知缺陷的排障记录（根因待查明，见 TODO）
-├── FlyDisk.ISCSI/                 # ★ W6-1：iSCSI 库 fork（上游 TalAloni/iSCSIConsole 1.5.6，LGPL-3.0）
-│   ├── FlyDisk.ISCSI.csproj       #   独立类库：Nullable/ImplicitUsings 关闭，隔离第三方代码
-│   ├── ISCSI/                     #   上游 ISCSI 源码（VirtualSCSITarget / ISCSIServer / SCSI CDB）
-│   ├── Utilities/                 #   上游 Utilities 源码（ByteUtils / BlockingQueue / CountdownLatch）
-│   └── README.md / LICENSE        #   来源、改动清单与许可证
-├── FlyDisk/                       # ★ 主程序：WinForms 管理员程序 + 引擎层
-│   ├── FlyDisk.slnx / FlyDisk.csproj
-│   ├── app.manifest               # requireAdministrator（脱机 + 独占 PhysicalDrive 必需）
-│   ├── Program.cs                 # 入口 + 未处理异常兜底
-│   ├── Form1.cs / Settings.cs / Inspector.cs / RemoteForm.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
-│   ├── L2Verify.cs                # L2 校验/修复（Engine.L2Verifier + L2VerifyForm，单文件）
-│   ├── HelpDocument.cs / 帮助文档.html   # 帮助文档（单文件双语，嵌入 exe + 每次启动覆盖落盘）
-│   ├── UpdateService.cs           # 检查更新（只比 csproj 里的 <Version> 是否不同）
-│   ├── Engine/                    # namespace FlyDisk.Engine
-│   ├── Models/                    # namespace FlyDisk.Models
-│   ├── Theming/                   # 浅色 / 深色主题
-│   ├── Localization/              # zh-CN.json / en-US.json（键按「模块.用途」命名）
-│   ├── Licenses/                  # 随程序分发的许可证全文
-│   ├── icons/                     # 应用图标（浅/深，ico + png + 源 svg）
-│   └── bin/ obj/ .vs/             # 生成产物与 IDE 缓存（禁止手工修改）
-└── 废/                            # ★ 归档区：仅存档，不要在此继续开发
-    ├── 阶段一-WinFsp文件系统层/     # 阶段一的文件系统实现
-    ├── 阶段一-IPC与SCM/            # 阶段一双进程形态（Core / Service / IpcClient / ServiceControlService）
-    ├── winfsp-native/ WinFsp.Native.Tests/ HelloFs/   # WinFsp 原生层实验与示例
-    ├── 第三方-WinFsp资料/           # winfsp 上游源码 / wiki / fstools-master（fsx 等）
-    ├── 第三方资料/                  # iSCSIConsole / DiskAccessLibrary 参考实现
-    ├── 无关目录/                    # pcl / docker / ISCSIConsole 备份等
-    ├── 阶段二-iSCSI块设备形态.md     # 阶段二立项与设计文档（历史）
-    ├── 关于内存缓存的进一步讨论.md    # 缓存方案（L1 淘汰 / L2 淘汰结构）设计依据
-    ├── 后续待办.md / 未解决的疑点.md / 深色主题.md / ...
-    └── RamCacheDisk/ RamCashDisk/ TestApp/ 等废弃实验工程
+│   ├── 双模式设计_安全与极速.md
+│   ├── 项目评审与优化建议.md
+│   ├── iSCSI克隆盘被判冗余路径_排障记录.md
+│   ├── iSCSI意外断联_分析报告.md
+│   ├── W8.0_停止安全门_施工计划.md
+│   ├── W8.1_并行target_POC_施工计划.md
+│   ├── W6-3_写回日志性能修复_记录.md
+│   ├── README_en.md
+│   ├── res/
+│   └── 未启用-开机自动化/
+├── FlyDisk.ISCSI/          # W6-1 fork：ISCSI/ + Utilities/，LGPL-3.0
+├── FlyDisk/                # 主程序 + 引擎
+│   ├── FlyDisk.slnx / FlyDisk.csproj / app.manifest
+│   ├── Form1.cs / Settings.cs / Inspector.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
+│   ├── L2Verify.cs / HelpDocument.cs / 帮助文档.html / UpdateService.cs / Program.cs
+│   ├── Engine/ Models/ Theming/ Localization/ Licenses/ icons/
+│   └── bin/ obj/ .vs/      # 生成产物，禁止手改
+└── third_party/            # 上游参考/许可证，不参与编译
 ```
 
-> **注意**：`废/` 下的文档（`阶段二-iSCSI块设备形态.md`、`关于内存缓存的进一步讨论.md`、`后续待办.md`、`未解决的疑点.md` 等）
-> 曾长期放在仓库根目录，源码注释里仍有对它们的引用；它们现在**已归档**。当前活跃文档只有 `README.md`、`TODO.md`
-> 与 `docs/` 下的设计 / 排障记录。
+- 历史规划文档已移到仓库外 `D:\机械增压\归档\`；本仓库只保留当前代码与 `docs/` 设计/排障记录。
+- 路线/下一步看根目录 `..\FlyDisk_下一步工作清单与方案.md`；`TODO.md` 只保留功能/缺陷明细。
 
-> **注意**：`废/` 下的 `第三方资料` 目录，尽管标记为废，但依旧很有价值，标记为废只是避免上传到GitHub中带来不必要的麻烦，并不是说它已经没有价值了。
+---
 
-***
+## 四、规则
 
-## 四、重要规则（必须严格遵守）
+### 4.1 代码与文档
 
-### 4.1 禁止编译、运行与 Git 操作
+- 显式 `using`、中文注释/UI、`#region`；Win32 P/Invoke 集中在文件尾 `#region Win32 API`；每个源文件顶部版权/授权。
+- 命名空间按层：`FlyDisk` / `FlyDisk.Engine` / `FlyDisk.Models` / `FlyDisk.Theming` / `FlyDisk.Localization`；不要引入阶段一命名空间。
+- 用户可见文本走 `Locale.T(key)`，中英 JSON 同步；盘名走 `DiskText`，容量 1024 进制、吞吐 10 进制。
+- `帮助文档.html` 单文件双语，中英文同步；嵌 exe 并每次启动覆盖到 `%ProgramData%\FlyDisk\`。
+- 改代码同步更新本文件；路线决策写根目录路线文件，功能明细写 `TODO.md`。
+- 不修改 `bin/obj/.vs/__pycache__` 等生成目录；不修改第三方 fork 的上游版权头。
 
-1. **禁止执行任何形式的编译 / 构建操作**：`dotnet build` / `publish` / `run`、MSBuild、Visual Studio 构建、任何脚本化构建命令。
-2. **禁止运行项目、程序或可执行文件**：包括直接运行 `bin/` 下已生成的 `.exe`、挂载/卸载磁盘等系统级副作用操作、通过 docker 运行容器。
-3. **禁止执行任何测试代码**：不得自行运行单元测试、集成测试或任何验证脚本。
-4. **禁止使用Git**：不得使用任何 `git` 命令，除非用户明确说明授权。
+### 4.2 构建与测试
 
-> 原因：本项目涉及磁盘脱机 / 独占与挂载，编译产物运行会改动系统挂载点，风险较高。
+- 关闭正在运行的 FlyDisk（否则 DLL 被锁）后再编译。
+- 构建：
+  `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
+- 测试：
+  `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **225/225**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5），以最新 RESULT 为准。
+- 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
+- **测量口径（2026-12-08 踩过坑）**：`-WarmSeconds` **绝不能设 0**。QD1 下 10 秒只读约 9 MB，16 MiB 工作集热不起来，测到的是冷读盘（4K 4.3 ms/次 ≈ 231 IOPS），曾被误判成"代码回归"并回退了一次改动。基线一律 `-WarmSeconds 3`（diskspd 64K 顺序 `-Sh`），同一文件 `-ReuseFile`，三遍取中位。
+- 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
 
-### 4.2 修改后的验证方式
+### 4.3 Git / 两个仓库 / PR
 
-- 代码修改完成后，**一律交由用户在本地自行编译验证**，代理不得代替用户编译；
-- 需要运行或测试任何代码时，**只提供命令与步骤说明，由用户手动执行并反馈结果**；
-  - 我们的工作流程是代理修改，用户验证并反馈，代理再修改，用户再验证并反馈，如此往复；
-  - 所以并不需要代理急于一次性完成所有修改并且确保无误，可以进行多次的实验反馈。
-- 代理可做的静态检查仅限于：阅读代码、检索引用、确保修改在语法与逻辑上自洽。
-- **提交 PR 前必须完整跑一次 `smoke_stress.py`**（把 `docs/测试报告/` 下本次生成的报告与操作记录一并提交）；
-  报告头部带 `Body-SHA256`，用于证明正文没有被事后改动。跑法见脚本顶部的说明。
+**三个 remote，不要混：**
 
-### 4.3 代码与文档约定
+| remote | URL | 用途 |
+|---|---|---|
+| `origin` | `https://github.com/XuanJade/FlyDisk-next.git` | 主开发仓库；**PR 以它为准** |
+| `hdd` | `https://github.com/XuanJade/HDD-Supercharger.git` | 完整镜像/发布仓库；代码必须与 origin 同一提交 |
+| `upstream` | `https://github.com/youke1686/FlyDisk.git` | 原作者仓库；**只 fetch，不 push** |
 
-- 遵循项目现有风格：显式 `using`、中文注释与中文 UI 文案、`#region` 分区、Win32 P/Invoke 集中放在文件尾部的 `#region Win32 API` 中；
-  每个源文件顶部带版权与授权声明。
-- **命名空间按"层"划分**：新增文件按归属选 `FlyDisk`（界面）/ `FlyDisk.Engine`（引擎）/ `FlyDisk.Models`（配置与 DTO）/
-  `FlyDisk.Theming` / `FlyDisk.Localization`。**不要**再引入 `RamCacheDisk.*` 这类阶段一命名空间。
-- **本地化**：用户可见文本一律走 `Locale.T(key)`，中英各一份 JSON，键按「模块.用途」命名，改动需两份同步。
-- **硬盘描述**：用户可见的盘名一律走 `DiskText`（`Wide` 供选择框行、`Full` 供弹窗/日志/标题、`Short` 供续报），
-  禁止各处自拼 `磁盘 {0}（{1}）`；型号缺失统一「未知型号」，容量统一 TiB/GiB/MiB。
-- **帮助文档**：`帮助文档.html` 是单文件双语，改中文段落必须同步改英文段落；它嵌在 exe 里，每次启动覆盖写一份到 `%ProgramData%\FlyDisk\`。
-- **改代码同步更新本文件**；新的讨论与决策写进 `TODO.md`，结论收敛到 `TODO.md`。
-- 不修改 `废/` 下的归档内容（需要时先取回）；不触碰 `bin/`、`obj/`、`.vs/`、`__pycache__/` 等生成目录。
-- 更新代码后只需**关闭程序 → 重新编译 → 启动**即可生效（运行中编译会因 exe 被占用而失败；若目标正在运行，请先点「停止加速」
-  ——直接退程序会让盘留在脱机状态）。
+- 工作分支固定 `feature/dual-mode`；`main` 是发布/基线。不要在 `main` 上直接开发。
+- **提交前**：`git remote -v` 确认三个 remote；`git status` 确认没有别人的未提交改动；`git fetch origin hdd`。
+- 一个逻辑改动一个提交；提交信息中文，写清“做了什么 / 影响面 / 测试结果”。不要把代码、文档、无关修复混在一个提交。
+- **推送**：
+  ```text
+  git push origin feature/dual-mode
+  git push hdd feature/dual-mode
+  ```
+  两个仓库必须指向同一提交；不要只推一个。
+- **开 PR**（没有 `gh` CLI，用浏览器）：
+  - 主 PR：`https://github.com/XuanJade/FlyDisk-next/compare/main...feature/dual-mode?expand=1`
+  - 镜像 PR：`https://github.com/XuanJade/HDD-Supercharger/compare/main...feature/dual-mode?expand=1`
+  - base=`main`，head=`feature/dual-mode`；标题中文；正文至少写 **改了什么 / 为什么 / 影响面与风险 / 测试命令与结果**。
+  - 只有 origin 的 PR 合并后，才把 `main` 快进到同一提交，再同步 `hdd` 的 `main`；不要长期让两个 main 分叉。
+- **禁止**：`git push upstream`、对 `main` 强推、把未测试的 W8.1 hazard 改动直接合 main。
+- **当前状态**：`feature/dual-mode` 可能领先远端；新窗口先 `git log --oneline origin/feature/dual-mode..HEAD` 看未推送提交，再决定 push/PR。
 
-### 4.4 单位与口径
+### 4.4 单位
 
-- **容量 = 1024 进制标 MiB / GiB / TiB，吞吐 = 10 进制标 MB/s**。要守的是**"标注必须与进制一致"**
-  ——1024 进制的值不能写 `GB`（设置对话框那处已从 `(GB)` 改为 `(GiB)`）。
-- 检查器里读速是 **UI 侧按秒采样差分**出来的（快照只有累计计数）：`加速后读取` = `ReadSectorsTotal` 增量，
-  `原盘读取` = 回源块数 × 4 KiB；窗口 **1 秒**，单位 MB/s（10⁶）。
+- 容量 1024 进制标 MiB/GiB/TiB；吞吐 10 进制标 MB/s。检查器读速是 UI 按秒差分（`ReadSectorsTotal` 增量、回源块×4 KiB），窗口 1 秒。
 
-***
+---
 
 ## 五、环境与依赖
 
 | 项 | 说明 |
-| --- | --- |
+|---|---|
 | 目标框架 | .NET 10.0（`net10.0-windows`） |
-| 语言特性 | nullable、隐式 using；`AllowUnsafeBlocks` **必需**（`CacheService` 的指针操作 + `PhysicalDiskHandle` 的原始扇区读写） |
-| 外部依赖 | `FlyDisk.ISCSI`（仓库内 fork，源自 NuGet `ISCSI` 1.5.6）+ NuGet `DiskAccessLibrary.Win32` 1.6.3（`Disk` 基类与 Win32 助手），均 LGPL-3.0；`System.ServiceProcess.ServiceController` 10.0.12（拉起 MSiSCSI 服务） |
-| 管理员权限 | `app.manifest` 声明 `requireAdministrator` |
-| 数据目录 | `%ProgramData%\FlyDisk\`：`config.json`（**用户可手动修改**）+ `state.json`（程序本地状态，**不应手改**，顶部带多行注释）+ `debug-security.log` + `crash.log` + 落盘的帮助文档；L2 容器与索引在各缓存卷的 `FlyDisk.Cache\<设备身份散列>\`（`cache.dat` / `index.bin`，v4 账本头含源盘写入计数基线）。两个 JSON 都带 `SchemaVersion`，版本不符 ⇒ 旧文件改名 `.old` 并出厂重置（不迁移）。升级到账本 v4 后**不支持降级**：旧 exe 会把 v4 当版本不符而启动失败，需手动删除缓存目录。旧布局（`FlyDisk.Cache` 根目录下的同名文件）不再支持，启动时提示删除 |
-| 解决方案 | `FlyDisk/FlyDisk.slnx`（主程序 + `FlyDisk.ISCSI` 类库） |
+| 语言 | nullable、隐式 using；`AllowUnsafeBlocks` 必需（CacheService 指针 + PhysicalDiskHandle 原始扇区） |
+| 外部依赖 | `FlyDisk.ISCSI`（仓库内 fork，源自 NuGet ISCSI 1.5.6）+ `DiskAccessLibrary.Win32` 1.6.3，LGPL-3.0；`System.ServiceProcess.ServiceController` 10.0.12 |
+| 管理员 | `app.manifest` requireAdministrator |
+| 数据目录 | `%ProgramData%\FlyDisk\`：`config.json`（可手改）、`state.json`（不要手改）、`debug-security.log`、`crash.log`、帮助文档；L2 在 `<卷根>\FlyDisk.Cache\<身份散列>\`（`cache.dat`/`index.bin`/可选 `wb.journal`）。JSON 有 `SchemaVersion`，不符改名 `.old` 出厂重置；v4 账本不支持降级 |
+| 解决方案 | `FlyDisk/FlyDisk.slnx`（主程序 + FlyDisk.ISCSI） |

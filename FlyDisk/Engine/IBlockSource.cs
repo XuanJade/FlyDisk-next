@@ -20,11 +20,10 @@ using System;
 namespace FlyDisk.Engine
 {
     /// <summary>
-    /// 块读取源：**缓存层与 LUN 后端只认这个接口**，不认底层是本地物理盘还是远端盘。
+    /// 块读取源：**缓存层与 LUN 后端只认这个接口**，不认底层实现细节。
     ///
-    /// 本地实现 = <see cref="PhysicalDiskHandle"/>（整盘脱机 + 独占 + 原始扇区）；
-    /// 远端实现 = 协议客户端（把读写请求送到对端）。
-    /// 引入它是为了三职责共用同一套 L1 / L2 / 账本 / iSCSI target：**只换块源，其余一行不动**。
+    /// 当前唯一实现 = <see cref="PhysicalDiskHandle"/>（整盘脱机 + 独占 + 原始扇区）。
+    /// 抽象出来的价值：缓存层 / L2 账本 / iSCSI target 都只依赖这一层，换块源不必动它们。
     ///
     /// 线程前提：调用方是库的 target 工作线程（每个 target 一个后台线程串行执行 SCSI 命令），
     /// 所以实现不必考虑并发读写。
@@ -42,14 +41,24 @@ namespace FlyDisk.Engine
 
         /// <summary>按字节偏移写一段（调用方保证 [offset, offset+count) 落在源内且 count &gt; 0）</summary>
         void Write(long byteOffset, byte[] data, int dataOffset, int count);
+
+        /// <summary>
+        /// 允许**同时**有多少个在途请求（W8.1）。
+        ///
+        /// 默认 1 = 串行（现状：<see cref="PhysicalDiskHandle"/> 用一个文件指针 + 同步 ReadFile，
+        /// 并发调用会互相踩指针）。
+        /// 缓存层据此决定源盘并发闸的大小：闸门大小 = min(配置的 ParallelIo, 本值)。
+        /// 只有真的支持并发（OVERLAPPED 通道池）的实现才返回大于 1。
+        /// </summary>
+        int MaxConcurrentIo => 1;
     }
 
     /// <summary>
     /// 块源的"身份与形状"——**缓存层需要的全部信息，不含读写能力**。
     ///
-    /// 本地从 <see cref="PhysicalDiskInfo"/> 构造；远端从协议握手结果构造（对端把这同样的几项报过来）。
-    /// 有了它，<c>CacheService</c> / <c>SsdCacheService</c> 就不必感知块源在本地还是远端——
-    /// 而 L2 的"设备身份"与"账本是否可信"两条判据也随之对两端一致。
+    /// 从 <see cref="PhysicalDiskInfo"/> 构造。
+    /// 有了它，<c>CacheService</c> / <c>SsdCacheService</c> 就不必感知块源的具体形态——
+    /// 而 L2 的"设备身份"与"账本是否可信"两条判据只依赖这几项事实。
     /// </summary>
     public sealed class BlockSourceInfo
     {
@@ -77,18 +86,18 @@ namespace FlyDisk.Engine
         /// <summary>
         /// **我们打开它之前**，它是否处于"对别的程序可见/可写"的状态。
         /// 这是"上次留下的 L2 账本是否可信"的判据：**为假才敢采信账本**（见 SsdCacheService 类注释）。
-        /// 本地 = 打开该物理盘之前它是否联机；远端 = **服务端打开它那块盘时**是否联机（由服务端捎过来）。
+        /// = 打开该物理盘之前它是否联机。
         /// </summary>
         public bool WasOnline { get; init; }
 
         /// <summary>
-        /// 可移动设备（USB / 1394 / SD / MMC，或介质可移动）。本地从 <see cref="PhysicalDiskInfo.IsRemovableDevice"/> 复制；
-        /// **远端恒 false**。UI 用它决定"只要用 L2 就必须每次启动校验、不给绕过"。
+        /// 可移动设备（USB / 1394 / SD / MMC，或介质可移动）。从 <see cref="PhysicalDiskInfo.IsRemovableDevice"/> 复制。
+        /// UI 用它决定"只要用 L2 就必须每次启动校验、不给绕过"。
         /// </summary>
         public bool IsRemovableDevice { get; init; }
 
         /// <summary>
-        /// 热插拔盘（不是可移动设备，但设备能在运行中拔下，典型是开了热插拔的 SATA 口）。**远端恒 false**。
+        /// 热插拔盘（不是可移动设备，但设备能在运行中拔下，典型是开了热插拔的 SATA 口）。
         /// UI 用它决定"盘原本联机时除校验 / 清空 / 中止之外，额外给「无视风险启动」"。
         /// </summary>
         public bool IsHotPlugDisk { get; init; }

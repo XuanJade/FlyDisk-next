@@ -82,9 +82,6 @@ namespace FlyDisk
             Bind("settings.groupAdvancedL2", groupBoxAdvancedL2);
             Bind("settings.ssdConservative", lblSsdConservative);
             Bind("settings.ghostFraction", lblGhostFraction);
-            Bind("settings.groupRemote", groupBoxRemote);
-            Bind("settings.remotePort", lblRemotePort);
-            Bind("settings.remoteAddress", lblRemoteAddress);
 
             LocalizationManager.Apply(this);
             ApplyTooltips();
@@ -137,10 +134,6 @@ namespace FlyDisk
             _tips.SetToolTip(lblL2Summary, Locale.T("settings.tip.l2Summary"));
             _tips.SetToolTip(btnL2Manage, Locale.T("settings.tip.l2Manage"));
             _tips.SetToolTip(btnModeManage, Locale.T("settings.tip.modeManage"));
-            _tips.SetToolTip(lblRemotePort, Locale.T("settings.tip.remotePort"));
-            _tips.SetToolTip(numRemotePort, Locale.T("settings.tip.remotePort"));
-            _tips.SetToolTip(lblRemoteAddress, Locale.T("settings.tip.remoteAddress"));
-            _tips.SetToolTip(txtRemoteAddress, Locale.T("settings.tip.remoteAddress"));
         }
 
         private void Settings_Load(object sender, EventArgs e)
@@ -183,8 +176,6 @@ namespace FlyDisk
             numGhostFraction.Value = ClampDecimal((decimal)_config.SsdCacheGhostFraction,
                 numGhostFraction.Minimum, numGhostFraction.Maximum);
 
-            numRemotePort.Value = ClampDecimal(_config.RemoteListenPort, numRemotePort.Minimum, numRemotePort.Maximum);
-            txtRemoteAddress.Text = _config.RemotePeerAddress;
 
             RefreshL2Summary();
             UpdateValueLabels();
@@ -378,8 +369,6 @@ namespace FlyDisk
             _config.SsdConservativeThreshold = trackSsdConservative.Value / 100.0;
             _config.SsdCacheGhostFraction = (double)numGhostFraction.Value;
 
-            _config.RemoteListenPort = (int)numRemotePort.Value;
-            _config.RemotePeerAddress = txtRemoteAddress.Text.Trim();
 
             // L2 的每盘条目由「L2 管理」直接改在 _config.L2Disks 上；这里不覆盖。
             DialogResult = DialogResult.OK;

@@ -39,6 +39,10 @@ namespace FlyDisk.Engine
     ///
     /// 线程前提：只由 <see cref="CachedPhysicalDisk"/> 在 `_ioLock` 内调用（SCSI 工作线程 /
     /// 写回线程 / Drain 串行），不单独加锁。
+    ///
+    /// **性能口径（2026-12-07 修正）**：一条记录 = 若干次 Write + **一次** Flush(true)。
+    /// 文件**绝不能**用 `FileOptions.WriteThrough` 打开——那样每个 Write 都是一次同步设备写，
+    /// 1 MiB / 4 KiB 块就是 256 次，实测 4 MB/s 封顶（真机 CDM 掉速的根因）。
     /// </summary>
     internal sealed class WriteBackJournal : IDisposable
     {
@@ -68,8 +72,15 @@ namespace FlyDisk.Engine
             string? directory = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
+            // **刻意不用 FileOptions.WriteThrough**（2026-12-07 真机实测）：WriteThrough 是按**单次 Write 调用**
+            // 生效的，而 Append 是一条记录里**每个块各调一次** Write。于是 4 KiB 块下一条 1 MiB 记录
+            // = 256 次同步设备写，实测单条 250 ms（4.0 MB/s），把整条写路径的吞吐钉死在 ~4 MB/s ——
+            // 真机 CDM 的 SEQ 写 3.3 MB/s、4K 写 1.0 MB/s 正是这个上限。
+            // 耐久性由记录末尾的 Flush(true)（= FlushFileBuffers）保证：它同时落数据与文件长度，
+            // 而且我们**只在它返回之后**才向 SCSI 确认。不开 WriteThrough 不放宽任何语义，
+            // 只是把"每 4 KiB 落一次盘"还原成"一条记录落一次盘"。实测同一条 1 MiB 记录 3.2 ms（310 MB/s）。
             _stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 4096,
-                FileOptions.WriteThrough);
+                FileOptions.None);
             try
             {
                 OpenOrCreateHeader();
@@ -180,7 +191,8 @@ namespace FlyDisk.Engine
             {
                 _stream.Write(data, 0, data.Length);
             }
-            // 写前日志必须真正落盘后才能向上层确认；WriteThrough + Flush(true) 同时保数据与文件长度。
+            // 写前日志必须真正落盘后才能向上层确认。Flush(true) 会把这个文件的全部缓冲（含刚写入的整条记录）
+            // 连同文件长度一起落到设备；**确认在它返回之后**，所以掉电语义与"每条记录一次 fsync"完全一致。
             _stream.Flush(true);
         }
 

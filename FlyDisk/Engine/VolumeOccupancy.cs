@@ -43,7 +43,7 @@ namespace FlyDisk.Engine
         public static OccupancyScanResult Scan(int diskNumber, Action<int, int>? onProgress, CancellationToken ct,
             bool includeSelf = false)
         {
-            List<VolumePrefix> volumes = GetVolumePrefixes(diskNumber, out string? locateError, out string trace);
+            List<VolumeRef> volumes = GetVolumePaths(diskNumber, out string? locateError, out string trace);
             if (volumes.Count == 0)
             {
                 // 定位失败时把中间事实一并落盘并显示：枚举到几个卷、每个卷打开/IOCTL/反查的结果。
@@ -59,7 +59,7 @@ namespace FlyDisk.Engine
 
             var prefixes = new List<string>(volumes.Count + 1);
             var displayRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (VolumePrefix volume in volumes)
+            foreach (VolumeRef volume in volumes)
             {
                 prefixes.Add(volume.DevicePrefix);
                 displayRoots[volume.DevicePrefix] = volume.DisplayRoot;
@@ -75,18 +75,25 @@ namespace FlyDisk.Engine
             return HandleInfoRetriever.FindOccupants(prefixes, displayRoots, onProgress, ct, includeSelf);
         }
 
-        /// <summary>一个卷：句柄里出现的前缀 + 给人看的根路径</summary>
-        private readonly record struct VolumePrefix(string DevicePrefix, string DisplayRoot);
+        /// <summary>一个卷：卷路径（`\\?\Volume{GUID}\`）+ 句柄里出现的前缀 + 给人看的根路径</summary>
+        internal readonly record struct VolumeRef(string VolumePath, string DevicePrefix, string DisplayRoot);
+
+        /// <summary>
+        /// 该盘上的所有卷（W8.0 停止前的卷入 `FlushFileBuffers` 要用）。
+        /// 与 <see cref="Scan"/> 同一份枚举口径，只是把**卷路径**也一起交出去。
+        /// </summary>
+        internal static List<VolumeRef> GetVolumePaths(int diskNumber, out string? error, out string trace)
+            => GetVolumePrefixes(diskNumber, out error, out trace);
 
         /// <summary>
         /// 找出属于 <paramref name="diskNumber"/> 的所有卷，返回 `\Device\HarddiskVolumeN\` 形式的前缀
         /// 以及它对应的可读根路径（`E:\`，没有挂载点时用卷 GUID 路径）。
         /// 定位不到时返回空表，并通过 <paramref name="trace"/> 给出逐卷的中间事实（便于排障）。
         /// </summary>
-        private static List<VolumePrefix> GetVolumePrefixes(int diskNumber, out string? error, out string trace)
+        private static List<VolumeRef> GetVolumePrefixes(int diskNumber, out string? error, out string trace)
         {
             error = null;
-            var prefixes = new List<VolumePrefix>();
+            var prefixes = new List<VolumeRef>();
             var notes = new List<string>();
             var volumeName = new StringBuilder(260);
 
@@ -129,7 +136,7 @@ namespace FlyDisk.Engine
                 }
 
                 notes.Add($"  命中：{volumePath} → {device}");
-                prefixes.Add(new VolumePrefix(device.TrimEnd('\\') + "\\", GetDisplayRoot(volumePath)));
+                prefixes.Add(new VolumeRef(volumePath, device.TrimEnd('\\') + "\\", GetDisplayRoot(volumePath)));
             }
             while (FindNextVolumeW(find, volumeName, volumeName.Capacity));
 
