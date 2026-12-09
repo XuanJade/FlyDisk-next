@@ -19,8 +19,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing.Text;
-using System.Net;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,7 +43,7 @@ namespace FlyDisk
         private AppState _state;
 
         /// <summary>
-        /// 一次「启动加速」里的单个会话：一块盘 = 一个引擎实例；远程形态是 `Disk == null` 的单会话。
+        /// 一次「启动加速」里的单个会话：一块盘 = 一个引擎实例。
         ///
         /// 为什么每块盘要独立实例（路线 A，见 AGENTS.md §2.1）：`TargetService` 的
         /// 设备 / 缓存 / LUN / target / server / 发起端全是单份字段，一个实例只能管一块盘；
@@ -56,13 +54,12 @@ namespace FlyDisk
         /// </summary>
         private sealed class Session
         {
-            public PhysicalDiskInfo? Disk { get; init; }   // null = 远程会话
+            public required PhysicalDiskInfo Disk { get; init; }
             public required DiskConfig Config { get; init; }
             public required TargetService Engine { get; init; }
-            public bool IsRemote => Disk == null;
         }
 
-        /// <summary>本次已建立的会话（本地多盘按启动顺序；远程形态只有一项且 <see cref="Session.Disk"/> 为 null）</summary>
+        /// <summary>本次已建立的会话（多盘按启动顺序）</summary>
         private readonly List<Session> _sessions = new();
 
         /// <summary>UI 默认显示的会话（列表第一项）；没有会话时为 null</summary>
@@ -93,7 +90,6 @@ namespace FlyDisk
         private readonly ToolStripMenuItem _verifyL2MenuItem;
         private readonly ToolStripMenuItem _reonlineMenuItem;
         private readonly ToolStripMenuItem _occupancyMenuItem;
-        private readonly ToolStripMenuItem _remoteMenuItem;
         private readonly ToolStripMenuItem _modeMenuItem;
         private readonly ToolStripMenuItem _l2ManageMenuItem;
         private readonly ToolStripMenuItem _languageMenuItem;
@@ -109,24 +105,6 @@ namespace FlyDisk
 
         /// <summary>本窗体的控件文本登记表（见 <see cref="ILocalizable"/>；主窗体的文本几乎都是动态的，这里主要先留骨架）</summary>
         public Dictionary<string, List<Control>> TextBindings { get; } = new();
-
-        // ===== 远程形态的运行期状态（见 后续待办.md 第一节）=====
-        // **角色不是一个配置字段**：它由"谁开放监听 / 谁配对"协商产生，下面这两个引用就是它的全部体现。
-        /// <summary>监听方：接受连接用的监听器（拨号方为 null）。断开配对后仍保留，可以继续等下一个对端</summary>
-        private TcpListener? _remoteListener;
-
-        /// <summary>监听循环是否已经在跑（0/1，用 Interlocked 保证只有一个 Accept 循环）</summary>
-        private int _accepting;
-
-        /// <summary>
-        /// 当前配对的对端——**两端共用这一个类型**，差别只在"谁监听、谁拨号"（见 RemotePeer 的类注释）。
-        /// 配对之后两端对等：本端既能被对方要盘，也能反过来要对方的盘。
-        /// </summary>
-        private RemotePeer? _peer;
-
-        private string _remoteStatus = string.Empty;
-        private bool _remoteStartPending;                    // 已发出选盘请求、正在等对端确认
-        private string _remoteDiskIdentity = string.Empty;   // 上次用的那块对端盘（选盘对话框里默认选它）
 
         public Form1()
         {
@@ -178,12 +156,6 @@ namespace FlyDisk
             _occupancyMenuItem = new ToolStripMenuItem(Locale.T("menu.occupy"));
             _occupancyMenuItem.Click += 占用查询ToolStripMenuItem_Click;
             menuStrip1.Items.Add(_occupancyMenuItem);
-
-            // 「远程」入口：与「校验 L2」同构（一个顶层项 = 一个对话框）。
-            // 本地加速运行中置灰（三职责互斥）；远程已配对 / 运行中时可用（用户要能查看与断开）。
-            _remoteMenuItem = new ToolStripMenuItem(Locale.T("menu.remote"));
-            _remoteMenuItem.Click += 远程ToolStripMenuItem_Click;
-            menuStrip1.Items.Add(_remoteMenuItem);
 
             // 「语言」入口：**直接放在菜单栏**（不塞进设置窗的犄角旮旯），切换**即时生效**并持久化。
             _zhLanguageMenuItem = new ToolStripMenuItem(Locale.T("menu.language.zh"));
@@ -255,7 +227,6 @@ namespace FlyDisk
             _l2ManageMenuItem.Text = Locale.T("menu.l2Manage");
             _verifyL2MenuItem.Text = Locale.T("menu.verifyL2");
             _reonlineMenuItem.Text = Locale.T("menu.reonline");
-            _remoteMenuItem.Text = Locale.T("menu.remote");
             _languageMenuItem.Text = Locale.T("menu.language");
             _zhLanguageMenuItem.Text = Locale.T("menu.language.zh");
             _enLanguageMenuItem.Text = Locale.T("menu.language.en");
@@ -362,11 +333,11 @@ namespace FlyDisk
 
         /// <summary>
         /// 「模式管理」：在副本上编辑每盘模式，确定后写回全局配置并落盘。
-        /// 运行中禁用（本轮口径：模式改动下次启动生效）；远程形态固定安全，也不提供。
+        /// 运行中禁用（本轮口径：模式改动下次启动生效）。
         /// </summary>
         private void 模式管理ToolStripMenuItem_Click(object? sender, EventArgs e)
         {
-            if (IsAnyTargetRunning || HasTargetWork || _peer != null)
+            if (IsAnyTargetRunning || HasTargetWork)
             {
                 Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"), Locale.T("mode.msg.stopFirst"));
                 return;
@@ -467,7 +438,7 @@ namespace FlyDisk
                 List<PhysicalDiskInfo> owned = disks.Where(d => owners.Contains(L2Verifier.Identify(d))).ToList();
                 if (owned.Count == 0)
                 {
-                    // 容器在、但归属的那块盘不在本机：没接上 / 已在别处联机 / 远程形态（本地校验只支持本地盘）。
+                    // 容器在、但归属的那块盘不在本机：没接上 / 已在别处联机（本地校验只支持本地盘）。
                     // 此时**不回退到完整清单**——本机没有任何正确的候选，让用户从盘堆里挑只会挑错。
                     Dialogs.Notice(this, Locale.T("dialog.notice.noOwnerDisk"), Locale.T("main.msg.verifyNoOwnerDisk"));
                     return;
@@ -634,540 +605,6 @@ namespace FlyDisk
             OccupancyQuery.Run(this, picked, accelerated.Contains(picked.DiskNumber));
         }
 
-        /// <summary>
-        /// 「远程」对话框：**配对关系与监听的唯一管理入口**。
-        /// 它是**一次性的**——操作做完就关，长期状态由主界面那四处可变文本显示（见 后续待办.md 第一节的 UI 定稿）。
-        ///
-        /// 远程整体是**实验性特性**：进门前要先让用户在"不保证可用、不保证数据安全"上明确点头，
-        /// 所以下面第一件事就是那道警告（**每次都弹**，不做"不再提示"）。
-        /// </summary>
-        private void 远程ToolStripMenuItem_Click(object? sender, EventArgs e)
-        {
-            if (HasTargetWork) return;
-            if (!ConfirmExperimentalRemote()) return;
-
-            using var dialog = new RemoteForm(
-                _config,
-                isActive: () => _peer != null || _remoteListener != null,
-                statusText: () => _remoteStatus,
-                canDisconnect: () => !IsAnyTargetRunning && !HasTargetWork && !_remoteStartPending,
-                onOpenServer: OpenRemoteServer,
-                onPair: PairRemoteClient,
-                onDisconnect: DisconnectRemote);
-
-            dialog.ShowDialog(this);
-            ConfigService.Save(_config, out _);
-            RefreshStatus();
-        }
-
-        /// <summary>
-        /// 「远程」的实验性特性警告。
-        ///
-        /// 要挡住的是两类后果，必须写明白：
-        /// ① **不保证可用**——配对/传输都可能失败或卡住，它是自研协议、只经过有限的联调；
-        /// ② **不保证数据安全**——通道**不加密**，而且一旦同意对端要盘，本机会把**整块物理盘脱机后交出去**，
-        ///    对方在其上写什么、程序出什么缺陷，都可能落到你的数据上。
-        ///
-        /// 返回 false = 用户没同意，**不进入远程界面**（不是"进去但不操作"）。
-        /// </summary>
-        private bool ConfirmExperimentalRemote()
-        {
-            return Dialogs.Proceed(this, Locale.T("dialog.experimental"),
-                Locale.T("main.msg.experimentalRemote"));
-        }
-
-        /// <summary>【监听方】开放监听。**此时不脱机任何盘**——只有对端点名要某块盘、你点了同意之后才脱机</summary>
-        private void OpenRemoteServer(int port)
-        {
-            try
-            {
-                _config.RemoteListenPort = port;
-                var listener = new TcpListener(IPAddress.Any, port);
-                listener.Start();
-                _remoteListener = listener;
-                _remoteStatus = Locale.T("main.remote.listening", port);
-
-                Log(Locale.T("main.log.remoteServiceOpened", port));
-                Log(Locale.T("main.log.remoteNoEncryption"));
-
-                EnsureAccepting();
-            }
-            catch (Exception ex)
-            {
-                _remoteListener = null;
-                Dialogs.Fail(this, Locale.T("dialog.fail.openRemote"), Locale.T("main.msg.openRemoteFailed", ex.Message));
-            }
-            RefreshStatus();
-        }
-
-        /// <summary>
-        /// 【监听方】在后台**循环**等对端连上来（直到监听器被关闭）。
-        ///
-        /// **必须循环**：只接一次的话，"断开后再配对"就没人接了——对端 TCP 连得上（backlog 收得下），
-        /// 但没人跟它握手，它会**卡在"正在配对远程服务"**上。
-        /// </summary>
-        private void AcceptLoop(TcpListener listener)
-        {
-            try
-            {
-                while (true)
-                {
-                    RemotePeer? peer;
-                    try
-                    {
-                        // 分派规则见 RemotePeer.Accept：新建实例 / 挂到旧实例 / 返回 null（拒绝）
-                        peer = RemotePeer.Accept(listener, _peer);
-                    }
-                    catch (Exception ex)
-                    {
-                        // **只有"监听器真被关掉"才是正常退出**（用户在「远程」里点了关闭）。
-                        // 其余异常一律是"这一条连接是垃圾"——连上却不发 Hello 的探针、扫端口的扫描器、
-                        // 握手途中被掐断。**绝不能把循环带走**：循环一死，监听 socket 还在、内核照旧完成
-                        // 三次握手，于是对端"连得上却永远等不到 HelloAck"，表现为配对长时间不响应（已实际踩到）。
-                        // 判据是"字段里的引用还是不是我自己"——关闭服务时会先把它摘成 null。
-                        if (!ReferenceEquals(_remoteListener, listener)) return;
-                        Log(Locale.T("main.log.droppedHandshake", ex.Message));
-                        continue;
-                    }
-
-                    if (peer == null)
-                    {
-                        Invoke(new Action(() =>
-                        {
-                            Log(Locale.T("main.log.rejectedNewConnection"));
-                            RefreshStatus();
-                        }));
-                        continue;
-                    }
-
-                    // 用同步 Invoke：让"认领"在下一轮 Accept 之前完成
-                    Invoke(new Action(() =>
-                    {
-                        if (ReferenceEquals(peer, _peer))
-                        {
-                            // 旧实例的链路接回来了（它可能在用对方的盘，本地 target 不受影响）
-                            _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-                            Log(Locale.T("main.log.connectionRestored", peer.PeerName));
-                        }
-                        else
-                        {
-                            _peer?.Dispose();
-                            _peer = peer;
-                            HookPeer(peer);
-                            _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-                            Log(Locale.T("main.log.paired", peer.PeerName));
-                        }
-                        RefreshStatus();
-                    }));
-                }
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _accepting, 0);
-            }
-        }
-
-        /// <summary>确保监听循环在跑（开放服务时、以及断开配对之后，都要重新开始等下一个对端）</summary>
-        private void EnsureAccepting()
-        {
-            TcpListener? listener = _remoteListener;
-            if (listener == null) return;
-            if (Interlocked.CompareExchange(ref _accepting, 1, 0) != 0) return;
-
-            Task.Run(() =>
-            {
-                try
-                {
-                    AcceptLoop(listener);
-                }
-                catch (Exception ex)
-                {
-                    Interlocked.Exchange(ref _accepting, 0);
-                    Log(Locale.T("main.log.acceptLoopCrashed", ex.Message));
-                }
-            });
-        }
-
-        /// <summary>给新配对的对端挂回调（两端共用同一套）</summary>
-        private void HookPeer(RemotePeer peer)
-        {
-            peer.OnAuthorize = AuthorizeRemoteDisk;
-            peer.OnStateChanged += () => { if (IsHandleCreated) BeginInvoke(new Action(RefreshStatus)); };
-            peer.OnServiceEnded += OnRemoteServiceEnded;
-
-            // **对端主动断开**（不是掉线）：清掉它、回到"等待配对"，并重新开始等下一个对端。
-            // 不处理的话，本端会一直停在"已配对·等待重连"——实际再也不会有人连回来。
-            peer.OnPeerLeft += () =>
-            {
-                if (!IsHandleCreated) return;
-                BeginInvoke(new Action(() =>
-                {
-                    if (ReferenceEquals(_peer, peer)) _peer = null;
-                    _remoteStartPending = false;
-                    _remoteStatus = _remoteListener != null ? Locale.T("main.remote.listeningWaiting") : string.Empty;
-                    Log(Locale.T("main.log.peerLeft", peer.PeerName));
-                    EnsureAccepting();
-                    RefreshStatus();
-                }));
-            };
-        }
-
-        /// <summary>
-        /// 【服务端】全流程**唯一的人工闸门**："是否信任并同意脱机"。
-        /// 由协议服务端在它的连接线程上调用，这里 marshal 回 UI 线程等用户点击
-        /// （是同步 Invoke：连接线程会一直等到你点完，期间 UI 本身是响应的）。
-        /// </summary>
-        private bool AuthorizeRemoteDisk(PhysicalDiskInfo target, string client)
-        {
-            if (InvokeRequired)
-            {
-                return (bool)Invoke(new Func<PhysicalDiskInfo, string, bool>(AuthorizeRemoteDisk), target, client);
-            }
-
-            if (IsAnyTargetRunning || HasTargetWork) return false;
-
-            return Dialogs.Confirm(this, Locale.T("dialog.authorizeRemote"),
-                Locale.T("main.msg.authorizeRemote", target.DiskNumber, target.Model,
-                    target.SizeText, target.BytesPerSector, client));
-        }
-
-        /// <summary>【监听方】关闭远程服务（**还配对着时拒绝**，与"挂着 iSCSI 就拒绝停止"同源）</summary>
-        private void CloseRemoteServer()
-        {
-            if (_remoteListener == null) return;
-
-            if (_peer != null)
-            {
-                Dialogs.Notice(this, Locale.T("dialog.closeRejected"),
-                    Locale.T("main.msg.stillPairedCannotClose", _peer.PeerName));
-                return;
-            }
-
-            // **先摘引用、再 Stop**：AcceptLoop 靠"字段里的引用还是不是它自己"来区分
-            // "我是被用户关掉的（正常退出）"与"刚才是某条垃圾连接（记条日志继续接）"。
-            // 顺序反过来的话，Stop 触发的那次异常会被当成垃圾连接，循环就在一个死监听器上空转了。
-            TcpListener? listener = _remoteListener;
-            _remoteListener = null;
-            try { listener?.Stop(); } catch { /* 已经停了 */ }
-            _remoteStatus = string.Empty;
-            Log(Locale.T("main.log.remoteServiceClosed"));
-            RefreshStatus();
-        }
-
-        /// <summary>【客户端】发起配对（在后台线程做网络连接，**不阻塞 UI**）</summary>
-        private void PairRemoteClient(string address)
-        {
-            if (!TryParseAddress(address, out string host, out int port))
-            {
-                Dialogs.Notice(this, Locale.T("dialog.notice.badAddress"), Locale.T("main.msg.badAddressFormat"));
-                return;
-            }
-
-            _remoteStatus = Locale.T("main.remote.pairing", address);
-            Log(Locale.T("main.log.pairingRemote", address));
-            RefreshStatus();
-
-            Task.Run(() =>
-            {
-                try
-                {
-                    RemotePeer peer = RemotePeer.Connect(host, port);
-                    BeginInvoke(new Action(() =>
-                    {
-                        _peer = peer;
-                        HookPeer(peer);
-                        _remoteStatus = Locale.T("main.remote.pairedWithAddress", peer.PeerName, address);
-                        Log(Locale.T("main.log.pairedWithAddress", peer.PeerName, address));
-                        RefreshStatus();
-                    }));
-                }
-                catch (Exception ex)
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        _remoteStatus = string.Empty;
-                        Log(Locale.T("main.log.pairFailed", ex.Message));
-                        Dialogs.Fail(this, Locale.T("dialog.fail.pair"), Locale.T("main.msg.pairFailed", ex.Message));
-                        RefreshStatus();
-                    }));
-                }
-            });
-        }
-
-        private static bool TryParseAddress(string address, out string host, out int port)
-        {
-            host = string.Empty;
-            port = 0;
-            int colon = address.LastIndexOf(':');
-            if (colon <= 0 || colon == address.Length - 1) return false;
-            host = address[..colon].Trim();
-            return int.TryParse(address[(colon + 1)..].Trim(), out port) && port > 0 && port <= 65535;
-        }
-
-        /// <summary>
-        /// 【已配对】取消正在进行的"选盘 + 等对端授权"：**只放弃这次请求，配对与连接都保留**。
-        /// 与「断开配对」是两回事——后者是解除连接层的动作（见 <see cref="DisconnectRemote"/>）。
-        /// 之所以由主按钮承担：上一步就是这枚按钮按下去的（「启动加速」），在同一枚按钮上取消最符合直觉。
-        /// </summary>
-        private void CancelRemoteRequest()
-        {
-            _peer?.CancelPendingRequest();
-            _remoteStartPending = false;
-            _remoteStatus = Locale.T("main.remote.pairedWith", _peer?.PeerName);
-            Log(Locale.T("main.log.requestCancelled"));
-            RefreshStatus();
-        }
-
-        /// <summary>【已配对】断开配对（**只在加速停止时可用**——不能从正在跑的数据层脚下抽走连接）</summary>
-        private void DisconnectRemote()
-        {
-            if (IsAnyTargetRunning || HasTargetWork)
-            {
-                Dialogs.Notice(this, Locale.T("dialog.notice.stopFirst"), Locale.T("main.msg.stopBeforeDisconnect"));
-                return;
-            }
-
-            if (_peer != null)
-            {
-                _peer.Disconnect();   // 先告诉对端"我是主动走的"，它才会立刻回到"等待配对"而不是等重连
-                _peer.Dispose();
-                _peer = null;
-            }
-            _remoteStartPending = false;
-            _remoteStatus = _remoteListener != null ? Locale.T("main.remote.listeningWaiting") : string.Empty;
-            Log(Locale.T("main.log.remoteDisconnected"));
-            EnsureAccepting();        // 监听方：重新开始等下一个对端
-            RefreshStatus();
-        }
-
-        /// <summary>
-        /// 【客户端】点「启动加速」：列对端磁盘 → 弹「选择硬盘」→ 请求对端脱机 → 成功后起本地 iSCSI target。
-        /// 网络往返都在后台线程，主按钮在这期间显示「取消请求」
-        /// （**取消走主按钮**，因为上一步就是它按下去的，在同一枚按钮上取消最符合直觉）。
-        /// </summary>
-        private void StartRemoteTarget()
-        {
-            RemotePeer peer = _peer!;
-
-            // **列盘也要走后台线程**：它是同步网络往返，放在 UI 线程上会把界面钉死。
-            // （而且"沉默等待"意味着它可能等很久——对端进程卡死时我们不设请求超时。）
-            _remoteStatus = Locale.T("main.remote.fetchingDisks");
-            RefreshStatus();
-
-            Task.Run(() =>
-            {
-                IReadOnlyList<RemoteDiskInfo> disks;
-                try
-                {
-                    disks = peer.ListDisks();
-                }
-                catch (Exception ex)
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-                        Log(Locale.T("main.log.fetchDisksFailed", ex.Message));
-                        Dialogs.Fail(this, Locale.T("dialog.fail.fetchDisks"), Locale.T("main.msg.fetchDisksFailed", ex.Message));
-                        RefreshStatus();
-                    }));
-                    return;
-                }
-
-                BeginInvoke(new Action(() => PickRemoteDisk(peer, disks)));
-            });
-        }
-
-        /// <summary>列盘回来后（UI 线程）：弹「选择硬盘」→ 再在后台请求对端脱机</summary>
-        private void PickRemoteDisk(RemotePeer peer, IReadOnlyList<RemoteDiskInfo> disks)
-        {
-            _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-            RefreshStatus();
-
-            if (disks.Count == 0)
-            {
-                Dialogs.Notice(this, Locale.T("dialog.notice.peerNoDisks"), Locale.T("main.msg.peerNoDisks"));
-                return;
-            }
-
-            using var pick = new PickerForm(disks, _remoteDiskIdentity, "selectDisk.ok.start");
-            if (pick.ShowDialog(this) != DialogResult.OK || pick.SelectedRemoteDisk == null) return;
-            RemoteDiskInfo chosen = pick.SelectedRemoteDisk;
-
-            _remoteStartPending = true;
-            _remoteStatus = Locale.T("main.remote.diskSelected", chosen.DisplayName);
-            Log(Locale.T("main.log.waitingServer"));   // 过程信息走日志，不占按钮文案
-            RefreshStatus();
-
-            Task.Run(() =>
-            {
-                try
-                {
-                    BlockSourceInfo info = peer.BeginService(chosen.Identity);
-                    BeginInvoke(new Action(async () =>
-                    {
-                        try
-                        {
-                            await FinishRemoteStartAsync(peer, info, chosen.Identity);
-                        }
-                        catch (Exception ex)
-                        {
-                            // async void 回调：异常绝不能再往外抛（会走 Application.ThreadException）。
-                            Log(Locale.T("main.log.startFailed", ex.Message));
-                            Dialogs.Fail(this, Locale.T("dialog.startFailed"), ex.Message);
-                        }
-                    }));
-                }
-                catch (OperationCanceledException)
-                {
-                    // 用户点了「取消请求」：正常路径，不该报错——配对与连接都还在
-                    BeginInvoke(new Action(() =>
-                    {
-                        _remoteStartPending = false;
-                        RefreshStatus();
-                    }));
-                }
-                catch (Exception ex)
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        _remoteStartPending = false;
-                        _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-                        Log(Locale.T("main.log.peerRejected", ex.Message));
-                        Dialogs.Fail(this, Locale.T("dialog.remoteStartFailed"), ex.Message);
-                        RefreshStatus();
-                    }));
-                }
-            });
-        }
-
-        /// <summary>
-        /// 通知对端"我不再用这块盘了"。失败只落诊断日志——调用点处在 async void 的 UI 回调里，
-        /// 异常再往外抛会直接进 Application.ThreadException，而"通知失败"本身不影响本地收尾。
-        /// </summary>
-        private static async Task EndRemoteServiceQuietly(RemotePeer peer)
-        {
-            try { await Task.Run(peer.EndService); }
-            catch (Exception ex) { LogService.DebugFile($"通知对端收回盘失败（已忽略）：{ex.Message}"); }
-        }
-
-        /// <summary>
-        /// 对端授权通过之后、在 UI 线程上完成的远程启动收尾。
-        ///
-        /// **独立成方法**是为了让上面那个 <c>BeginInvoke(async …)</c> 回调只剩一层 try/catch：
-        /// async void 回调里逸出的异常会直接进 Application.ThreadException（表现为"程序出错"弹窗）。
-        /// </summary>
-        private async Task FinishRemoteStartAsync(RemotePeer peer, BlockSourceInfo info, string identity)
-        {
-            bool stillRequested = _remoteStartPending;
-            _remoteStartPending = false;
-            _remoteDiskIdentity = identity;
-            // 选盘等授权期间仍可取消；起本地 target 后进入不可重入的启停阶段。
-            if (HasTargetWork || IsAnyTargetRunning) return;
-            if (!stillRequested || !ReferenceEquals(_peer, peer))
-            {
-                await EndRemoteServiceQuietly(peer);
-                return;
-            }
-
-            // L2 启动前预检：本地 / 远程共用同一份本地 L2，所以口径完全一致
-            // （差别只有两点：远程不判"盘原本是否联机"，也不支持逐块校验，见 PrepareL2BeforeStart）。
-            if (!PrepareL2BeforeStart(_config, info, -1, localOnlineCheck: false, out _))
-            {
-                await EndRemoteServiceQuietly(peer);
-                return;
-            }
-
-            _targetOperationPending = true;
-            _targetOperationStarting = true;
-            RefreshStatus();
-            try
-            {
-                // 远程也是一个普通会话（Disk == null），与本地会话共用同一套启停/检查器逻辑
-                Session session = CreateSession(disk: null, index: 0);
-                if (await StartRemoteTargetCore(session, peer, info))
-                {
-                    _sessions.Add(session);
-                    _remoteStatus = Locale.T("main.remote.accelerating", info.Model);
-                    Log(Locale.T("main.log.remoteDiskReady", info.Model, ((double)info.SizeBytes / 1024 / 1024 / 1024).ToString("F1")));
-                    LogAutoMountResult(session.Engine, isPrimary: true);
-                }
-                else
-                {
-                    await EndRemoteServiceQuietly(peer);
-                }
-            }
-            finally
-            {
-                _targetOperationPending = false;
-                RefreshStatus();
-            }
-        }
-
-        /// <summary>
-        /// 远程形态的启动。**L2 账本的一切已经在 <see cref="PrepareL2BeforeStart"/> 里问完了**
-        /// （远程与本地共用同一份本地 L2，所以口径一致），这里只剩"起引擎 + 处理返回值"。
-        /// </summary>
-        private async Task<bool> StartRemoteTargetCore(Session session, RemotePeer peer, BlockSourceInfo info)
-        {
-            try
-            {
-                EngineResult result = await Task.Run(() => session.Engine.StartRemote(peer, info));
-                if (result.Ok) return true;
-
-                Log(Locale.T("main.log.startFailed", result.Message));
-                Dialogs.Fail(this, Locale.T("dialog.remoteStartFailed"), result.Message);
-                return false;
-            }
-            catch (Exception ex)
-            {
-                // 真异常（例如自动 iSCSI 登录失败、L2 初始化失败）：同样按"启动失败"处理，
-                // 由调用方收回远端服务；异常消息里已带可读的处置建议。
-                Log(Locale.T("main.log.startFailed", ex.Message));
-                Dialogs.Fail(this, Locale.T("dialog.remoteStartFailed"), ex.Message);
-                return false;
-            }
-        }
-
-        /// <summary>对端宣告"我没法继续提供了"（盘被拔等）：**停掉本地 target**，让上层干净地看到设备消失</summary>
-        private async void OnRemoteServiceEnded(string reason)
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action<string>(OnRemoteServiceEnded), reason);
-                return;
-            }
-
-            Log(Locale.T("main.log.peerStoppedServing", reason));
-            // 启动期间的结束通知延后到当前操作完成，不能并发驱动同一个生命周期。
-            while (_targetOperationPending)
-            {
-                await Task.Delay(100);
-                if (IsDisposed) return;
-            }
-            _targetOperationPending = true;
-            _targetOperationStarting = false;
-            RefreshStatus();
-            try
-            {
-                Session? session = _sessions.Find(s => s.IsRemote);
-                if (session != null && session.Engine.IsRunning)
-                {
-                    EngineResult stopped = await Task.Run(() => session.Engine.Stop());
-                    if (stopped.Ok) _sessions.Remove(session);
-                    else Log(Locale.T("main.log.stopLocalFailed", stopped.Message));
-                }
-            }
-            catch (Exception ex)
-            {
-                Log(Locale.T("main.log.stopLocalFailed", ex.Message));
-            }
-            finally { _targetOperationPending = false; }
-
-            _remoteStartPending = false;
-            _remoteStatus = Locale.T("main.remote.pairedWith", _peer?.PeerName);
-            RefreshStatus();
-        }
-
         #endregion
 
         #region 启停
@@ -1206,14 +643,14 @@ namespace FlyDisk
         {
             try
             {
-                string? remote = await UpdateService.FetchRemoteVersionAsync();
-                if (remote == null) return;   // 取不到：静默
+                string? latest = await UpdateService.FetchRemoteVersionAsync();
+                if (latest == null) return;   // 取不到：静默
 
                 string current = UpdateService.CurrentVersion;
-                if (string.Equals(remote, current, StringComparison.OrdinalIgnoreCase)) return;   // 版本一致：静默
+                if (string.Equals(latest, current, StringComparison.OrdinalIgnoreCase)) return;   // 版本一致：静默
 
                 // 只比"是否不同"，不比大小：本地比远端新（如从源码自己编译）时也会走到这里，这没问题。
-                Log(Locale.T("main.log.updateAvailable", current, remote, UpdateService.RepoUrl));
+                Log(Locale.T("main.log.updateAvailable", current, latest, UpdateService.RepoUrl));
             }
             catch (Exception ex)
             {
@@ -1379,31 +816,12 @@ namespace FlyDisk
         }
 
         /// <summary>
-        /// 主按钮：**三个形态共用一个按钮、就地换文案**（启动加速 / 取消请求 / 停止加速 / 关闭远程服务 …）。
-        /// 按钮永远只表达"按下去会发生什么"——过程信息（如"等待服务端操作"）走日志，不占按钮文案。
+        /// 主按钮：**两个形态共用一个按钮、就地换文案**（启动加速 / 停止加速）。
+        /// 按钮永远只表达"按下去会发生什么"——过程信息走日志，不占按钮文案。
         /// </summary>
         private void btnStartStop_Click(object? sender, EventArgs e)
         {
             if (HasTargetWork) return;
-            // ① 已配对：**两端对等**——本端能点「启动加速」去用对方的盘
-            if (_peer != null)
-            {
-                // 本端正在被对方用（或等对方重连）：主按钮是灰的，这里再兜一次
-                if (_peer.IsServingPeer || _peer.ServiceHoldRemainSeconds > 0) return;
-                if (_remoteStartPending) { CancelRemoteRequest(); return; }   // 「取消请求」
-                if (IsAnyTargetRunning) { StopTarget(); return; }           // 「停止加速」
-                StartRemoteTarget();                                        // 「启动加速」
-                return;
-            }
-
-            // ② 只开着监听、还没配对
-            if (_remoteListener != null)
-            {
-                CloseRemoteServer();
-                return;
-            }
-
-            // ③ 本地（现状）
             if (IsAnyTargetRunning) StopTarget();
             else StartTarget();
         }
@@ -1622,10 +1040,10 @@ namespace FlyDisk
         }
 
         /// <summary>
-        /// 会话的唯一创建点：**所有盘（包括第一块）与远程都走这里**。
+        /// 会话的唯一创建点：**所有盘（包括第一块）都走这里**。
         /// 每块盘拿一份配置副本、一个独立引擎，回调也在这里统一挂。
         /// </summary>
-        private Session CreateSession(PhysicalDiskInfo? disk, int index)
+        private Session CreateSession(PhysicalDiskInfo disk, int index)
         {
             DiskConfig config = BuildSessionConfig(disk, index);
             var engine = new TargetService(config);
@@ -1915,7 +1333,7 @@ namespace FlyDisk
             // 紧随其后的启动若还看旧快照就会继续判"联机"、逼用户再点一次。
             bool wasOnlineNow = PhysicalDiskHandle.Probe(disk.DiskNumber).IsOnline;
             return PrepareL2BeforeStart(config, BlockSourceInfo.FromDisk(disk, wasOnlineNow),
-                disk.DiskNumber, localOnlineCheck: true, out allowOnlineLedger, disk);
+                disk, out allowOnlineLedger);
         }
 
         /// <summary>
@@ -1931,9 +1349,9 @@ namespace FlyDisk
                 if (ok) continue;
 
                 // 这块盘已经在启动流程里被脱机，停止失败时它仍是脱机的
-                string text = session.Disk != null
-                    ? Locale.T("main.log.stopFailedWithDisk", DiskText.Full(session.Disk, forceOffline: true), error)
-                    : Locale.T("main.log.stopFailed", error);
+                // 这块盘已经在启动流程里被脱机，停止失败时它仍是脱机的
+                string text = Locale.T("main.log.stopFailedWithDisk",
+                    DiskText.Full(session.Disk, forceOffline: true), error);
                 Log(text);
                 failures.Add(text);
             }
@@ -2033,29 +1451,16 @@ namespace FlyDisk
         }
 
         /// <summary>
-        /// 为第 <paramref name="index"/> 个会话派生**运行时配置副本**（`disk == null` 为远程会话）：
+        /// 为第 <paramref name="index"/> 个会话派生**运行时配置副本**：
         /// index 0 保持配置原端口/IQN；index &gt; 0 端口 = 配置端口 + 序号、IQN = 配置 IQN + 后缀。
         /// 其余字段全部由 <see cref="DiskConfig.Clone"/> 原样复制，新增字段不会漏。
         /// </summary>
-        private DiskConfig BuildSessionConfig(PhysicalDiskInfo? disk, int index)
+        private DiskConfig BuildSessionConfig(PhysicalDiskInfo disk, int index)
         {
             bool secondary = index > 0;
 
-            // 每块盘各自解析 L2；远程形态没有本地盘配置，沿用旧版单盘字段作兜底
-            bool l2Enabled;
-            string l2Path;
-            long l2Max;
-            int l2Sectors = 0;
-            if (disk != null)
-            {
-                l2Enabled = ResolveL2(disk, out l2Path, out l2Max, out l2Sectors);
-            }
-            else
-            {
-                l2Enabled = _state.EnableSsdCache;
-                l2Path = _state.SsdCachePath;
-                l2Max = _state.SsdCacheMaxBytes;
-            }
+            // 每块盘各自解析 L2
+            bool l2Enabled = ResolveL2(disk, out string l2Path, out long l2Max, out int l2Sectors);
 
             DiskConfig config = _config.Clone();
             config.TargetIqn = secondary ? $"{_config.TargetIqn}-{index + 1}" : _config.TargetIqn;
@@ -2063,36 +1468,26 @@ namespace FlyDisk
             config.EnableSsdCache = l2Enabled;
             config.SsdCachePath = l2Path;
             config.SsdCacheMaxBytes = l2Max;
-            // 本地：按该盘 L2 条目 + 源盘扇区推导块几何；远程没有本地条目，留给引擎按最小块推导
-            config.RuntimeGeometry = disk != null
-                ? BlockGeometry.Clamped(disk.BytesPerSector, l2Sectors, disk.SizeBytes)
-                : null;
+            // 按该盘 L2 条目 + 源盘扇区推导块几何
+            config.RuntimeGeometry = BlockGeometry.Clamped(disk.BytesPerSector, l2Sectors, disk.SizeBytes);
 
-            // 每块盘解析一次模式：无条目 / 远程 = 安全模式；非法 Mode 回落安全并落诊断日志。
+            // 每块盘解析一次模式：无条目 = 安全模式；非法 Mode 回落安全并落诊断日志。
             // 策略解析后交给引擎：PR2 接入读侧，W6-2/W6-3 接入写回与掉电保护。
-            DiskModeConfig? modeEntry = null;
-            string modeIdentity = string.Empty;
-            if (disk != null)
+            string modeIdentity = PhysicalDiskHandle.DescribeIdentity(disk);
+            DiskModeConfig? modeEntry = DiskModeConfig.Find(_config.DiskModes, modeIdentity);
+            if (modeEntry != null && !DiskModeConfig.TryParseMode(modeEntry.Mode, out _))
             {
-                modeIdentity = PhysicalDiskHandle.DescribeIdentity(disk);
-                modeEntry = DiskModeConfig.Find(_config.DiskModes, modeIdentity);
-                if (modeEntry != null && !DiskModeConfig.TryParseMode(modeEntry.Mode, out _))
-                {
-                    LogService.DebugFile(
-                        $"双模式：磁盘 {disk.DiskNumber} 的 Mode=[{modeEntry.Mode}] 非法，按安全模式处理");
-                }
+                LogService.DebugFile(
+                    $"双模式：磁盘 {disk.DiskNumber} 的 Mode=[{modeEntry.Mode}] 非法，按安全模式处理");
             }
 
             CachePolicy policy = CachePolicy.For(modeEntry, config);
             config.RuntimePolicy = policy;
             LogService.DebugFile(
-                disk != null
-                    ? $"双模式解析：磁盘 {disk.DiskNumber}（{disk.Model}）identity=[{modeIdentity}] " +
-                      $"条目={(modeEntry == null ? "无" : "有")} Mode={policy.Mode} Write={policy.Write} " +
-                      $"Journal={policy.JournalEnabled} Window={policy.DeferredWindowMs}ms " +
-                      $"L2={(config.EnableSsdCache ? "on" : "off")}"
-                    : $"双模式解析：远程会话固定安全模式 Mode={policy.Mode} " +
-                      $"Write={policy.Write} Journal={policy.JournalEnabled}");
+                $"双模式解析：磁盘 {disk.DiskNumber}（{disk.Model}）identity=[{modeIdentity}] " +
+                $"条目={(modeEntry == null ? "无" : "有")} Mode={policy.Mode} Write={policy.Write} " +
+                $"Journal={policy.JournalEnabled} Window={policy.DeferredWindowMs}ms " +
+                $"L2={(config.EnableSsdCache ? "on" : "off")}");
             return config;
         }
 
@@ -2173,33 +1568,21 @@ namespace FlyDisk
         /// ③ 读不到 / 未证明可靠 / 没基线 ⇒ 回退原判据：内建盘放行；可移动 / 热插拔盘不可信。
         /// 不可信提示统一为「校验 / 清空 / 中止」；隐藏开关 `AllowRiskBypass` 打开时额外给「无视风险启动」。
         /// </summary>
-        /// <param name="source">目标块源（本地 = 本机这块盘；远程 = 对端那块盘）——设备身份探测要用</param>
-        /// <param name="diskNumber">本地形态的物理盘号（远程传 -1，只用于文案）</param>
-        /// <param name="localOnlineCheck">
-        /// 是否要判"盘原本是否联机"：**只有本地形态需要**——远程盘的联机状态是对方的事，
-        /// 而且远程**不支持逐块校验**（见下）。
-        /// </param>
+        /// <param name="source">目标块源（本机这块盘）——设备身份探测要用</param>
+        /// <param name="disk">本地这块盘的快照（用于文案）</param>
         /// <param name="allowOnlineLedger">
         /// 只有当用户不可信提示里选了「无视风险启动」时才为 true（交给引擎放行联机账本）。
         /// </param>
         /// <returns>true = 可以继续启动；false = 用户中止或预检失败</returns>
-        private bool PrepareL2BeforeStart(DiskConfig config, BlockSourceInfo source, int diskNumber,
-            bool localOnlineCheck, out bool allowOnlineLedger, PhysicalDiskInfo? disk = null)
+        private bool PrepareL2BeforeStart(DiskConfig config, BlockSourceInfo source, PhysicalDiskInfo disk,
+            out bool allowOnlineLedger)
         {
             allowOnlineLedger = false;
             try
             {
-                // 所有"清空"类提示都要**精确到盘**，并统一走 DiskText（远程没有本地盘时退回缓存目录）
-                string diskText = disk != null
-                    ? DiskText.Full(disk)
-                    : diskNumber >= 0 ? DiskText.Short(diskNumber) : config.SsdCachePath;
-                // 远程形态没有会话副本可携带几何：clone 一份并补上最小块，避免污染全局配置
-                // （全局配置随后还会被「L2 校验」等流程 clone，若带上别的盘的几何会推导出错误的块大小）。
-                if (config.RuntimeGeometry == null)
-                {
-                    config = config.Clone();
-                    config.RuntimeGeometry = BlockGeometry.Minimal(source.BytesPerSector, source.SizeBytes);
-                }
+                // 所有"清空"类提示都要**精确到盘**，并统一走 DiskText
+                string diskText = DiskText.Full(disk);
+                int diskNumber = disk.DiskNumber;
 
                 if (!config.EnableSsdCache || string.IsNullOrWhiteSpace(config.SsdCachePath)) return true;
 
@@ -2231,7 +1614,7 @@ namespace FlyDisk
                 if (!HandleBlockSizeMismatch(config, diskText)) return false;
 
                 // ② 判定可信度（详见 docs/L2可信判据改造_SMART写入计数与账本v4.md）
-                bool bypassAllowed = localOnlineCheck && _config.AllowRiskBypass;
+                bool bypassAllowed = _config.AllowRiskBypass;
                 bool bypassEligible = false;
                 string untrusted;
 
@@ -2244,11 +1627,6 @@ namespace FlyDisk
                 {
                     untrusted = Locale.T("engine.l2.stampMismatch");
                     bypassAllowed = false;
-                }
-                else if (!localOnlineCheck)
-                {
-                    // 远程形态：读不到对端盘的计数，Clean 就放行（与旧行为一致）
-                    untrusted = string.Empty;
                 }
                 else if (source.WasOnline)
                 {
@@ -2278,22 +1656,6 @@ namespace FlyDisk
 
                 if (untrusted.Length > 0)
                 {
-                    if (!localOnlineCheck)
-                    {
-                        // 远程形态**不支持逐块校验**（要把整个缓存大小的数据从对端传回来），只能清空重建
-                        int remoteChoice = Dialogs.Choose(this, Locale.T("dialog.l2NeedsHandle"),
-                            Locale.T("main.msg.l2NeedsVerifyRemote", untrusted),
-                            Locale.T("l2.choose.clearAndStart"), Locale.T("l2.choose.abort"));
-                        if (remoteChoice != 0)
-                        {
-                            Log(Locale.T("main.log.remoteL2MustClear"));
-                            return false;
-                        }
-
-                        Log(Locale.T("main.log.l2Cleared", Locale.T("main.reason.userClearRemoteL2", untrusted)));
-                        return ClearLedgerForStart(config);
-                    }
-
                     int choice;
                     if (bypassAllowed)
                     {
@@ -2482,7 +1844,7 @@ namespace FlyDisk
         private bool ConfirmCapacityChange(DiskConfig config, string diskText)
         {
             if (!config.EnableSsdCache) return true;                    // 本次不用 L2：没有容量可谈
-            if (config.RuntimeGeometry is not { } geometry) return true; // 远程 / 未解析：不做本地容量预检
+            if (config.RuntimeGeometry is not { } geometry) return true; // 未解析（没有 L2 条目）：不做本地容量预检
 
             // ①′ 块大小不符（预检前段已问过；这里兜底，避免绕过预检的调用路径）
             if (!HandleBlockSizeMismatch(config, diskText)) return false;
@@ -2598,10 +1960,7 @@ namespace FlyDisk
 
             try
             {
-                bool remoteSession = _peer != null;
-                RemotePeer? peer = _peer;
-
-                // 逐个停止会话（本地多盘时每块盘一个引擎；远程单会话）。
+                // 逐个停止会话（多盘时每块盘一个引擎）。
                 // "还有 iSCSI 连接就拒绝停止"的守卫仍在各引擎内部（按自己的端口判连接）。
                 int stoppedCount = 0;
                 bool anyLeftOffline = false;
@@ -2612,86 +1971,61 @@ namespace FlyDisk
 
                     // W8.0：停止前要先确认这块盘上的卷已经写空——刷几百 MB 脏页会花几秒，
                     // 先说一句，免得用户以为按钮卡住了。
-                    if (!remoteSession && session.Disk != null)
-                    {
-                        Log(Locale.T("main.log.stopChecking", DiskText.Short(session.Disk.DiskNumber)));
-                    }
+                    Log(Locale.T("main.log.stopChecking", DiskText.Short(session.Disk.DiskNumber)));
 
                     EngineResult stopped = await Task.Run(() => session.Engine.Stop());
                     if (!stopped.Ok)
                     {
                         // **每块失败盘各问一次**：能正常停的就正常停，用户还需要知道是哪块盘出了问题
                         string failure = DescribeStopFailure(stopped);
-                        Log(session.Disk != null && !remoteSession
-                            ? Locale.T("main.log.stopFailedWithDisk", DiskText.Full(session.Disk, forceOffline: true), failure)
-                            : Locale.T("main.log.stopFailed", failure));
-                        bool forced = await HandleStopFailureAsync(session, stopped, remoteSession);
+                        Log(Locale.T("main.log.stopFailedWithDisk",
+                            DiskText.Full(session.Disk, forceOffline: true), failure));
+                        bool forced = await HandleStopFailureAsync(session, stopped);
                         if (forced)
                         {
                             stoppedCount++;
-                            if (session.Disk != null && !remoteSession) anyLeftOffline = true;
+                            anyLeftOffline = true;
                         }
                         continue;
                     }
 
                     stoppedCount++;
-                    if (session.Disk != null && !remoteSession)
+                    if (session.Engine.LastStopFlushMs > 0)
                     {
-                        if (session.Engine.LastStopFlushMs > 0)
-                        {
-                            Log(Locale.T("main.log.stopQuiet", DiskText.Short(session.Disk.DiskNumber),
-                                session.Engine.LastStopFlushMs));
-                        }
-                        Log(Locale.T("main.log.stopLedger", DiskText.Full(session.Disk, forceOffline: true),
-                            LedgerText(session.Engine.LastLedgerCommit)));
+                        Log(Locale.T("main.log.stopQuiet", DiskText.Short(session.Disk.DiskNumber),
+                            session.Engine.LastStopFlushMs));
+                    }
+                    Log(Locale.T("main.log.stopLedger", DiskText.Full(session.Disk, forceOffline: true),
+                        LedgerText(session.Engine.LastLedgerCommit)));
+                    _sessions.Remove(session);
+                    if (session.Config.EnableSsdCache)
+                    {
+                        // 用了 L2：盘必须保持脱机，跨重启的账本才敢采信
+                        anyLeftOffline = true;
+                        Log(Locale.T("main.log.stoppedDiskOffline", DiskText.Short(session.Disk.DiskNumber)));
                     }
                     else
                     {
-                        Log(Locale.T("main.log.stopRemote", LedgerText(session.Engine.LastLedgerCommit)));
-                    }
-                    _sessions.Remove(session);
-                    if (session.Disk != null && !remoteSession)
-                    {
-                        if (session.Config.EnableSsdCache)
+                        // 没用 L2：没有"保持脱机"的必要，停止成功就还给系统。
+                        // 只试一次（停止路径的重试只留给 iSCSI 登出）；失败只落主界面日志。
+                        int diskNumber = session.Disk.DiskNumber;
+                        string onlineError = string.Empty;
+                        bool online = await Task.Run(() =>
+                            session.Engine.TryReonlineDisk(diskNumber, out onlineError));
+                        if (online)
                         {
-                            // 用了 L2：盘必须保持脱机，跨重启的账本才敢采信
-                            anyLeftOffline = true;
-                            Log(Locale.T("main.log.stoppedDiskOffline", DiskText.Short(session.Disk.DiskNumber)));
+                            Log(Locale.T("main.log.stoppedDiskAutoOnline", DiskText.Short(diskNumber)));
                         }
                         else
                         {
-                            // 没用 L2：没有"保持脱机"的必要，停止成功就还给系统。
-                            // 只试一次（停止路径的重试只留给 iSCSI 登出）；失败只落主界面日志。
-                            int diskNumber = session.Disk.DiskNumber;
-                            string onlineError = string.Empty;
-                            bool online = await Task.Run(() =>
-                                session.Engine.TryReonlineDisk(diskNumber, out onlineError));
-                            if (online)
-                            {
-                                Log(Locale.T("main.log.stoppedDiskAutoOnline", DiskText.Short(diskNumber)));
-                            }
-                            else
-                            {
-                                anyLeftOffline = true;
-                                Log(Locale.T("main.log.stoppedDiskAutoOnlineFailed", DiskText.Short(diskNumber), onlineError));
-                            }
+                            anyLeftOffline = true;
+                            Log(Locale.T("main.log.stoppedDiskAutoOnlineFailed", DiskText.Short(diskNumber), onlineError));
                         }
                     }
                 }
 
-                // 「把盘还给系统」这句只在**本地**形态有意义：远程形态下那块盘在对方机器上，
-                // 脱机与否由对方管理，在本机提示"去联机"会误导用户。
-                if (stoppedCount > 0 && !remoteSession && anyLeftOffline) Log(Locale.T("main.log.releaseDiskHint"));
-
-                if (remoteSession && peer != null)
-                {
-                    // **必须通知对端"我不再用这块盘了"**：它会关掉盘句柄（盘保持脱机）。
-                    // 不发的话对端会一直以为你还在用，那块盘就一直被它独占着。
-                    // 注意**配对与连接保留**——用户可以立刻再选一块盘，不必重新配对。
-                    await Task.Run(peer.EndService);
-                    _remoteStatus = Locale.T("main.remote.pairedWith", peer.PeerName);
-                    Log(Locale.T("main.log.remoteStopped"));
-                }
+                // "把盘还给系统"这句只在**有盘确实留在脱机**时才提示
+                if (stoppedCount > 0 && anyLeftOffline) Log(Locale.T("main.log.releaseDiskHint"));
             }
             catch (Exception ex)
             {
@@ -2713,7 +2047,7 @@ namespace FlyDisk
         /// 返回 <c>true</c> = 用户选了强制停止且执行成功（调用方据此把会话移出并记"保持脱机"）。
         /// 关闭对话框（X / Esc）等同「确认」：会话继续运行，盘还在加速。
         /// </summary>
-        private async Task<bool> HandleStopFailureAsync(Session session, EngineResult failed, bool remoteSession)
+        private async Task<bool> HandleStopFailureAsync(Session session, EngineResult failed)
         {
             string reason = DescribeStopFailure(failed);
 
@@ -2727,9 +2061,7 @@ namespace FlyDisk
                 holders = await DescribeCloneOccupantsAsync(session);
             }
 
-            string head = session.Disk == null || remoteSession
-                ? Locale.T("stop.branch.remoteTarget", reason)
-                : Dialogs.DiskLine(DiskText.Full(session.Disk, forceOffline: true), reason);
+            string head = Dialogs.DiskLine(DiskText.Full(session.Disk, forceOffline: true), reason);
             if (holders.Length > 0) head += "\r\n" + holders;
 
             // W8.0：卷还没写完 / 写不完时，「强制停止」会丢掉尚未写进盘的数据——必须在用户选之前说清楚。
@@ -2749,7 +2081,7 @@ namespace FlyDisk
                 // 「检查占用」= 打开占用查询的选盘框，默认选中这块盘（加速中时是它的克隆盘）
                 int? preselect = session.Engine.CloneDiskNumbers.Count > 0
                     ? session.Engine.CloneDiskNumbers[0]
-                    : session.Disk?.DiskNumber;
+                    : session.Disk.DiskNumber;
                 BeginOccupancyQuery(preselect);
                 return false;
             }
@@ -2768,15 +2100,8 @@ namespace FlyDisk
             }
 
             _sessions.Remove(session);
-            if (session.Disk != null && !remoteSession)
-            {
-                Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
-                    LedgerText(session.Engine.LastLedgerCommit)));
-            }
-            else
-            {
-                Log(Locale.T("main.log.stopForcedRemote", LedgerText(session.Engine.LastLedgerCommit)));
-            }
+            Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
+                LedgerText(session.Engine.LastLedgerCommit)));
             return true;
         }
 
@@ -2875,9 +2200,7 @@ namespace FlyDisk
             : Locale.T("stop.ledger.clean");
 
         /// <summary>
-        /// 副标题三态（见 后续待办.md 第一节的主界面表与"副标题三态的依据"）：
-        /// 本地加速维持现状；**配对后**（连接层已建立、还没启动加速）统一叫"远程加速器"、**不区分端**；
-        /// 只有**真正开始服务**之后才按角色分成"远程服务端 / 远程客户端"。
+        /// 副标题：本地加速形态下的当前说法（见 后续待办.md 第一节的主界面表）。
         ///
         /// 主标题已移除，副标题直接占满窗体宽度并居中；位置只在真的变化时才写。
         /// </summary>
@@ -2930,11 +2253,8 @@ namespace FlyDisk
             // 「重新联机源盘」同样只在非运行时可点：运行中那块盘是本程序的块源，联机 = 同签名双盘 + 双写
             _reonlineMenuItem.Enabled = !anyRunning && !HasTargetWork;
 
-            // 「远程」只在**本地加速运行中**置灰；远程形态下要能打开（查看状态、断开）
-            _remoteMenuItem.Enabled = !HasTargetWork && !(anyRunning && _peer == null);
-
-            // 「模式」：运行中 / 启停中 / 远程形态都不可改（本轮口径：下次启动生效）
-            _modeMenuItem.Enabled = !anyRunning && !HasTargetWork && _peer == null && _remoteListener == null;
+            // 「模式」：运行中 / 启停中都不可改（本轮口径：下次启动生效）
+            _modeMenuItem.Enabled = !anyRunning && !HasTargetWork;
             _l2ManageMenuItem.Enabled = !anyRunning && !HasTargetWork;
             lblModeStatus.Text = BuildModeStatusText();
 
@@ -2947,54 +2267,7 @@ namespace FlyDisk
                 return;
             }
 
-            // ① **已配对**：两端共用同一套文案（身份对等），差别只体现在"本端是被用还是用别人"
-            if (_peer != null)
-            {
-                // 本端正在被对方用（或正在等对方重连）：主按钮灰掉——**行为完全由对方控制**
-                if (_peer.IsServingPeer || _peer.ServiceHoldRemainSeconds > 0)
-                {
-                    SetSubtitle(Locale.T("main.subtitle.remoteServer"));
-                    btnStartStop.Text = Locale.T("main.button.serving");
-                    btnStartStop.Enabled = false;
-                    lblTargetStatus.Text = _peer.ServiceHoldRemainSeconds > 0
-                        ? Locale.T("main.status.servingPeerUsingWaiting", _peer.PeerName, _peer.ServingDisplay, _peer.ServiceHoldRemainSeconds)
-                        : Locale.T("main.status.servingPeerUsing", _peer.PeerName, _peer.ServingDisplay);
-                    return;
-                }
-
-                btnStartStop.Enabled = true;
-
-                if (anyRunning)
-                {
-                    SetSubtitle(Locale.T("main.subtitle.remoteClient"));     // 只有"真正开始用"之后才按角色分端
-                    btnStartStop.Text = Locale.T("main.button.stop");
-                }
-                else if (_remoteStartPending)
-                {
-                    SetSubtitle(Locale.T("main.subtitle.remote"));
-                    btnStartStop.Text = Locale.T("main.button.cancelRequest");
-                }
-                else
-                {
-                    SetSubtitle(Locale.T("main.subtitle.remote"));     // 配对后、还没启动加速：**不区分端**
-                    btnStartStop.Text = Locale.T("main.button.start");
-                }
-
-                lblTargetStatus.Text = _peer.IsLinkDown ? Locale.T("main.status.linkDown") : _remoteStatus;
-                return;
-            }
-
-            // ② 只开着监听、还没配对
-            if (_remoteListener != null)
-            {
-                SetSubtitle(Locale.T("main.subtitle.remote"));
-                lblTargetStatus.Text = _remoteStatus;
-                btnStartStop.Text = Locale.T("main.button.closeRemote");
-                btnStartStop.Enabled = true;
-                return;
-            }
-
-            // ③ 本地（现状）
+            // 本地加速（唯一形态）
             SetSubtitle(Locale.T("main.subtitle.local"));
             btnStartStop.Enabled = true;
 
@@ -3081,8 +2354,7 @@ namespace FlyDisk
                 : Locale.T("main.log.autoLoginDisabled", engine.Config.TargetIqn, engine.ListenEndpoint));
 
             // 位置说明只打一次（列表第一项）：多盘时不必重复 N 遍。
-            // 本地与远程两种形态共用这一句：盘不会"搬"到系统「网络」位置（本地走的是回环 iSCSI，
-            // 远程挂载后同样是一块普通本地盘），在那里找盘是找不到的。
+            // 盘不会"搬"到系统「网络」位置（本机走的是回环 iSCSI），在那里找盘是找不到的。
             if (isPrimary) Log(Locale.T("main.log.diskPlacementHint"));
         }
 
@@ -3171,12 +2443,6 @@ namespace FlyDisk
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            _peer?.Dispose();
-            // 先摘引用再 Stop：否则 AcceptLoop 会把这个已死的监听器当成"垃圾连接"，
-            // 在退出过程里空转刷日志（每圈一次 Invoke + 一行字符串）。
-            TcpListener? listener = _remoteListener;
-            _remoteListener = null;
-            try { listener?.Stop(); } catch { /* 已经停了 */ }
             _tray.Dispose();   // Dispose 会一并把图标从通知区撤掉：进程退出后不该残留一个点不动的死图标
             _inspector?.Dispose();
             base.OnFormClosed(e);

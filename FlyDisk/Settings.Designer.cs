@@ -85,11 +85,6 @@ namespace FlyDisk
             lblSsdConservativeVal = new Label();
             lblGhostFraction = new Label();
             numGhostFraction = new NumericUpDown();
-            groupBoxRemote = new GroupBox();
-            lblRemotePort = new Label();
-            numRemotePort = new NumericUpDown();
-            lblRemoteAddress = new Label();
-            txtRemoteAddress = new TextBox();
             ((System.ComponentModel.ISupportInitialize)trackEviction).BeginInit();
             ((System.ComponentModel.ISupportInitialize)trackStop).BeginInit();
             ((System.ComponentModel.ISupportInitialize)numL1Max).BeginInit();
@@ -99,13 +94,11 @@ namespace FlyDisk
             ((System.ComponentModel.ISupportInitialize)numEvictionBatch).BeginInit();
             ((System.ComponentModel.ISupportInitialize)trackSsdConservative).BeginInit();
             ((System.ComponentModel.ISupportInitialize)numGhostFraction).BeginInit();
-            ((System.ComponentModel.ISupportInitialize)numRemotePort).BeginInit();
             groupBoxCache.SuspendLayout();
             groupBoxSsd.SuspendLayout();
             groupBoxDisk.SuspendLayout();
             groupBoxAdvancedL1.SuspendLayout();
             groupBoxAdvancedL2.SuspendLayout();
-            groupBoxRemote.SuspendLayout();
             SuspendLayout();
             // 
             // 基础（左栏）
@@ -478,49 +471,6 @@ namespace FlyDisk
             numGhostFraction.TabIndex = 4;
             numGhostFraction.Value = new decimal(new int[] { 1, 0, 0, 0 });
             // 
-            // groupBoxRemote
-            groupBoxRemote.Controls.Add(lblRemotePort);
-            groupBoxRemote.Controls.Add(numRemotePort);
-            groupBoxRemote.Controls.Add(lblRemoteAddress);
-            groupBoxRemote.Controls.Add(txtRemoteAddress);
-            groupBoxRemote.Location = new Point(440, 485);
-            groupBoxRemote.Name = "groupBoxRemote";
-            groupBoxRemote.Size = new Size(400, 105);
-            groupBoxRemote.TabIndex = 6;
-            groupBoxRemote.TabStop = false;
-            groupBoxRemote.Text = "远程";
-            // 
-            // lblRemotePort
-            lblRemotePort.AutoSize = true;
-            lblRemotePort.Location = new Point(15, 32);
-            lblRemotePort.Name = "lblRemotePort";
-            lblRemotePort.Size = new Size(71, 17);
-            lblRemotePort.TabIndex = 0;
-            lblRemotePort.Text = "监听端口:";
-            // 
-            // numRemotePort
-            numRemotePort.Location = new Point(130, 29);
-            numRemotePort.Maximum = new decimal(new int[] { 65535, 0, 0, 0 });
-            numRemotePort.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
-            numRemotePort.Name = "numRemotePort";
-            numRemotePort.Size = new Size(90, 23);
-            numRemotePort.TabIndex = 1;
-            numRemotePort.Value = new decimal(new int[] { 10808, 0, 0, 0 });
-            // 
-            // lblRemoteAddress
-            lblRemoteAddress.AutoSize = true;
-            lblRemoteAddress.Location = new Point(15, 67);
-            lblRemoteAddress.Name = "lblRemoteAddress";
-            lblRemoteAddress.Size = new Size(71, 17);
-            lblRemoteAddress.TabIndex = 2;
-            lblRemoteAddress.Text = "对端地址:";
-            // 
-            // txtRemoteAddress
-            txtRemoteAddress.Location = new Point(130, 64);
-            txtRemoteAddress.Name = "txtRemoteAddress";
-            txtRemoteAddress.Size = new Size(240, 23);
-            txtRemoteAddress.TabIndex = 3;
-            // 
             // 底部按钮
             // 
             btnDocs.Location = new Point(20, 615);
@@ -552,7 +502,6 @@ namespace FlyDisk
             Controls.Add(groupBoxDisk);
             Controls.Add(groupBoxAdvancedL1);
             Controls.Add(groupBoxAdvancedL2);
-            Controls.Add(groupBoxRemote);
             Controls.Add(btnDocs);
             Controls.Add(btnSave);
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -571,7 +520,6 @@ namespace FlyDisk
             ((System.ComponentModel.ISupportInitialize)numEvictionBatch).EndInit();
             ((System.ComponentModel.ISupportInitialize)trackSsdConservative).EndInit();
             ((System.ComponentModel.ISupportInitialize)numGhostFraction).EndInit();
-            ((System.ComponentModel.ISupportInitialize)numRemotePort).EndInit();
             groupBoxCache.ResumeLayout(false);
             groupBoxCache.PerformLayout();
             groupBoxSsd.ResumeLayout(false);
@@ -582,8 +530,6 @@ namespace FlyDisk
             groupBoxAdvancedL1.PerformLayout();
             groupBoxAdvancedL2.ResumeLayout(false);
             groupBoxAdvancedL2.PerformLayout();
-            groupBoxRemote.ResumeLayout(false);
-            groupBoxRemote.PerformLayout();
             ResumeLayout(false);
         }
 
@@ -629,10 +575,5 @@ namespace FlyDisk
         private Label lblSsdConservativeVal;
         private Label lblGhostFraction;
         private NumericUpDown numGhostFraction;
-        private GroupBox groupBoxRemote;
-        private Label lblRemotePort;
-        private NumericUpDown numRemotePort;
-        private Label lblRemoteAddress;
-        private TextBox txtRemoteAddress;
     }
 }
