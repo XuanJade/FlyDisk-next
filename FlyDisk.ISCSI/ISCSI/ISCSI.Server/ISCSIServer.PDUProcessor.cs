@@ -6,6 +6,8 @@
  */
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;   // FlyDisk 增量：接收分段计时
+using System.Threading;     // FlyDisk 增量：接收分段计时
 using ISCSI.Logging;
 using Utilities;
 
@@ -128,6 +130,8 @@ namespace ISCSI.Server
                 {
                     // RFC 3720: the iSCSI target layer MUST deliver the commands for execution (to the SCSI execution engine) in the order specified by CmdSN.
                     // e.g. read requests should not be executed while previous write request data is being received (via R2T)
+                    // FlyDisk 增量（W8.1 接收瘦身）：分发段（R2T 计算 + 记账）单列计时
+                    long dispatchBegin = Stopwatch.GetTimestamp();
                     List<SCSICommandPDU> commandsToExecute = null;
                     List<ReadyToTransferPDU> readyToTransferPDUs = new List<ReadyToTransferPDU>();
                     if (pdu is SCSIDataOutPDU)
@@ -163,11 +167,15 @@ namespace ISCSI.Server
                     {
                         state.RunningSCSICommands.Add(commandsToExecute.Count);
                     }
+                    Interlocked.Add(ref _dispatchTicks, Stopwatch.GetTimestamp() - dispatchBegin);
+
+                    long queueBegin = Stopwatch.GetTimestamp();
                     foreach (SCSICommandPDU commandPDU in commandsToExecute)
                     {
                         Log(Severity.Debug, "[{0}] Queuing command: CmdSN: {1}, InitiatorTaskTag: {2}", state.ConnectionIdentifier, commandPDU.CmdSN, commandPDU.InitiatorTaskTag.ToString("x"));
                         state.Target.QueueCommand(commandPDU.CommandDescriptorBlock, commandPDU.LUN, commandPDU.Data, commandPDU, state.OnCommandCompleted);
                     }
+                    Interlocked.Add(ref _queueTicks, Stopwatch.GetTimestamp() - queueBegin);
                 }
                 else if (pdu is LoginRequestPDU)
                 {
